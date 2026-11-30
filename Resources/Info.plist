@@ -9,9 +9,9 @@
     <key>CFBundleName</key>
     <string>GLB查看器</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4</string>
+    <string>1.4.1</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>

@@ -176,6 +176,7 @@
     <label><input type="checkbox" id="ckRot">自动旋转</label>
     <label><input type="checkbox" id="ckGrid" checked>网格</label>
     <label><input type="checkbox" id="ckSkel">显示骨骼</label>
+    <label><input type="checkbox" id="ckAnchor" title="把当前动画驱动的节点画成彩色小球（特效弹道可视化）">锚点</label>
   </div>
   <div class="grp">
     <label><input type="checkbox" id="ckFlat">棱角</label>
@@ -612,6 +613,7 @@ function addModel(id, name, b64, meta){
        track 名用节点 uuid（节点名常含 @ ( ) 空格，PropertyBinding 名字解析会炸） */
     const ap = pendingAnim.get(id); pendingAnim.delete(id);
     let animInfo = '';
+    const anchorClips = [];   // v1.4.1：每个注入片段驱动的基础节点名（锚点可视化用；无 payload 时保持空数组）
     if(ap && ap.clips && ap.clips.length){
       /* 重名节点唯一化：three.js track 按名字绑定只认一个，同名特效挂点(如 4 个 v_001)
          改成 name__2/__3 后每个实例都能拿到自己的轨道 */
@@ -657,6 +659,10 @@ function addModel(id, name, b64, meta){
           if(tracks.length){
             const c = new THREE.AnimationClip(clip.name, clip.duration || undefined, tracks);
             gltf.animations.push(c);
+            /* 采集本片段驱动的基础节点名（锚点可视化用） */
+            const drv = new Set();
+            for(const k in merged){ const m2 = merged[k]; if(m2.prop==='translation') drv.add(m2.node); }
+            anchorClips.push([...drv]);
           }
         }catch(e){ console.warn('特效动画构造失败', e); }
       }
@@ -665,8 +671,11 @@ function addModel(id, name, b64, meta){
     const mixer = gltf.animations.length ? new THREE.AnimationMixer(g) : null;
     const actions = gltf.animations.map(c => mixer ? mixer.clipAction(c) : null);
     scene.add(g);
+    /* 锚点数组与动画列表对齐：内嵌动画在前没有锚点（null），注入的从尾部偏移对齐 */
+    const anchorOff = gltf.animations.length - anchorClips.length;
     models.set(id, {group:g, mixer, actions, visible:true, name, meta:meta||{},
                     clips:gltf.animations.map(c=>({name:c.name||'动画', duration:c.duration||0})),
+                    anchorClips: gltf.animations.map((c,i)=> i>=anchorOff ? anchorClips[i-anchorOff] : null),
                     basicCache:new Map()});
     if(showSkeleton) addSkelFor(id, g);   // 骨骼开关开着时，新模型也叠加骨骼
     fitCamera(g);
@@ -698,6 +707,7 @@ function removeModel(id){
   if(models.size===0){ empty.style.display=''; hud.style.display='none';
     $('title').innerHTML='GLB查看器'; }
   renderSceneList(); renderFileInfo(); renderClipSel(); renderMatPanel();
+  rebuildAnchors();   // v1.4.1 当前模型被移除/切换后按新 activeId 重建锚点
 }
 function setVisible(id, v){ const m=models.get(id); if(m){ m.visible=v; m.group.visible=v; if(m.skel) m.skel.visible = v && showSkeleton; renderSceneList(); } }
 function playClip(id, idx){
@@ -710,10 +720,13 @@ function playClip(id, idx){
   a.reset().play(); a.paused=false;
   m.curClip = idx; paused=false;
   renderClipSel(); renderSceneList();
+  if(anchorOn && id===activeId) rebuildAnchors();   // v1.4.1 换片段重建锚点集合
 }
 function stopClip(id){
   const m=models.get(id); if(!m||!m.mixer) return;
-  m.mixer.stopAllAction(); m.curClip=-1; renderClipSel();
+  m.mixer.stopAllAction(); m.curClip=-1;
+  if(anchorOn && id===activeId) rebuildAnchors();   // 停播后无当前片段 → 清掉锚点
+  renderClipSel();
 }
 function setSpeed(x){ timeScale=x; $('spdSel').value=String(x); }
 function setWireframe(on){ setRenderMode(on?'wire':'tex'); }
@@ -789,6 +802,10 @@ $('btnCam').onclick = resetCamera;
 $('ckRot').onchange = e=>{ controls.autoRotate = e.target.checked; };
 $('ckGrid').onchange = e=>setGrid(e.target.checked);
 $('ckSkel').onchange = e=>setSkeleton(e.target.checked);
+/* v1.4.1 轨迹锚点开关 */
+$('ckAnchor').onchange = e=>{ anchorOn = e.target.checked; rebuildAnchors(); if(!anchorOn) showHud('锚点标记已关闭'); };
+/* App 自动化通道：Swift 经 viewer.setAnchor 开锚点 */
+function setAnchor(on){ anchorOn = !!on; $('ckAnchor').checked = anchorOn; rebuildAnchors(); }
 $('ckFlat').onchange = e=>setFlat(e.target.checked);
 $('ckLoop').onchange = e=>{ loopOn=e.target.checked;
   const m=activeId!=null?models.get(activeId):null;
@@ -899,6 +916,47 @@ function applyManualTexture(dataURL){
 }
 
 /* ============ 渲染循环 ============ */
+/* ===== v1.4.1 轨迹锚点可视化：把当前动画驱动的节点画成彩色小球（白播/光弹类特效的弹道一眼可见） ===== */
+let anchorOn = false;
+const anchorGroup = new THREE.Group(); scene.add(anchorGroup);
+const anchorGeo = new THREE.SphereGeometry(1, 14, 12);   // 单位球，实例化时按场景尺度缩放
+const anchorMats = [0xffdd33,0x33ddff,0xff44cc,0xff8833,0x66ff66,0xaa88ff].map(h=>new THREE.MeshBasicMaterial({color:h, depthTest:false, transparent:true, opacity:0.95}));
+function rebuildAnchors(){
+  while(anchorGroup.children.length) anchorGroup.remove(anchorGroup.children[0]);
+  if(!anchorOn || activeId==null) return;
+  const m = models.get(activeId);
+  if(!m || !m.anchorClips || m.curClip==null) return;
+  const names = m.anchorClips[m.curClip] || [];
+  if(!names.length) return;
+  /* 球半径取模型包围盒尺寸的 3%，最小 0.03（不同特效尺度差很大） */
+  const box = new THREE.Box3().setFromObject(m.group);
+  const size = box.getSize(new THREE.Vector3()).length() || 1;
+  const r = Math.max(size*0.03, 0.03);
+  let i = 0;
+  for(const nm of names){
+    /* 与轨迹绑定同源：唯一化后 name / name__2 / name__3 每个实例都建球 */
+    m.group.traverse(c=>{
+      if(c.name!==nm && c.name.indexOf(nm+'__')!==0) return;
+      const ball = new THREE.Mesh(anchorGeo, anchorMats[i % anchorMats.length]);
+      ball.scale.setScalar(r);
+      ball.renderOrder = 999;          // 永远画在模型贴片之上，不被光弹本体挡住
+      ball.userData.anchorNode = c.name;
+      anchorGroup.add(ball); i++;
+    });
+  }
+  if(i) showHud(`锚点标记：当前动画驱动 ${i} 个节点（彩色小球跟随移动）`);
+}
+const _anchorWP = new THREE.Vector3();
+function updateAnchors(){
+  if(!anchorOn || anchorGroup.children.length===0) return;
+  const m = models.get(activeId);
+  anchorGroup.visible = !!(m && m.visible);     // 模型隐时锚点一并藏
+  if(!anchorGroup.visible) return;
+  for(const b of anchorGroup.children){
+    const node = m.group.getObjectByName(b.userData.anchorNode);
+    if(node){ node.getWorldPosition(_anchorWP); b.position.copy(_anchorWP); }
+  }
+}
 function loop(){
   requestAnimationFrame(loop);
   const dt = clock.getDelta();
@@ -909,13 +967,14 @@ function loop(){
     fill.position.copy(camera.position).multiplyScalar(-1); fill.position.y = Math.abs(fill.position.y);
   }
   controls.update();
+  updateAnchors();          // v1.4.1 锚点小球每帧跟随驱动节点
   renderer.render(scene, camera);
   drawGizmo();
 }
 loop();
 
 /* ============ Swift 调用入口 ============ */
-window.viewer = { addModel, removeModel, setVisible, playClip, stopClip, setSpeed, setWireframe, setFlat, setSkeleton, setLight, setBackground, setGrid, resetCamera, screenshot, clearScene, setTexPayload, setAnimPayload, applyManualTexture, setRenderMode, showHud };
+window.viewer = { addModel, removeModel, setVisible, playClip, stopClip, setSpeed, setWireframe, setFlat, setSkeleton, setLight, setBackground, setGrid, resetCamera, screenshot, clearScene, setTexPayload, setAnimPayload, applyManualTexture, setRenderMode, setAnchor, showHud };
 report({type:'ready'});
 
 /* ============ 自动化验收通道 ============ */
@@ -924,6 +983,17 @@ report({type:'ready'});
 (function(){
   const q = new URLSearchParams(location.search);
   const glb = q.get('glb'), fx = (q.get('fx')||'').split(',').filter(Boolean);
+  /* v1.4.1 锚点验收辅助：浏览器通道无 Swift payload，注入一段 c166 弹道样例轨迹 */
+  if(glb && fx.includes('anchor')){
+    setAnimPayload('auto', {clips:[{name:'c166_skill2_bullet(mock)', duration:0.333, tracks:[
+      {node:'y_mod_c166_v_001', prop:'translation', comp:0, times:[0,0.333], values:[0.25,2.07]},
+      {node:'y_mod_c166_v_001', prop:'translation', comp:1, times:[0,0.333], values:[1,1]},
+      {node:'y_mod_c166_v_001', prop:'translation', comp:2, times:[0,0.333], values:[4.141,4.141]},
+      {node:'y_mod_c166_v_002', prop:'translation', comp:0, times:[0,0.333], values:[0.25,2.07]},
+      {node:'y_mod_c166_v_002', prop:'translation', comp:1, times:[0,0.333], values:[1,1]},
+      {node:'y_mod_c166_v_002', prop:'translation', comp:2, times:[0,0.333], values:[4.141,4.141]}
+    ]}]});
+  }
   if(!glb) return;
   /* 页面在 /web/ 子目录下，glb 路径相对服务器根 → 前缀 ../ 回到根（App 内 file:// 无参数不触发） */
   fetch('../' + glb).then(r=>r.arrayBuffer()).then(buf=>{
@@ -931,6 +1001,14 @@ report({type:'ready'});
     for(let i=0;i<bytes.length;i+=0x8000) b64 += String.fromCharCode.apply(null, bytes.subarray(i,i+0x8000));
     addModel('auto', glb.split('/').pop(), btoa(b64), {path:glb});
     if(fx.includes('skeleton')) setTimeout(()=>{ setSkeleton(true); $('ckSkel').checked=true; document.title='fx:skeleton-on'; }, 1500);
+    /* v1.4.1 锚点验收：开锚点 → 回报锚点球数量与首个驱动节点名 */
+    if(fx.includes('anchor')) setTimeout(()=>{
+      anchorOn = true; $('ckAnchor').checked = true; rebuildAnchors();
+      const m = activeId!=null?models.get(activeId):null;
+      if(!m){ document.title='fx:anchor no-model'; return; }
+      const names = (m.anchorClips && m.curClip!=null) ? (m.anchorClips[m.curClip]||[]) : [];
+      document.title = `fx:anchor balls=${anchorGroup.children.length} cur=${m.curClip} aclen=${m.anchorClips?m.anchorClips.length:'-'} anims=${m.actions.length} nodes=${names.length} first=${names[0]||'-'}`;
+    }, 5500);
     if(fx.includes('flat')) setTimeout(()=>{ setFlat(true); $('ckFlat').checked=true; document.title='fx:flat-on'; }, 2500);
     if(fx.includes('light')) setTimeout(()=>{ setLight({key:2.2, amb:0.15, fill:0.0}); document.title='fx:light-on'; }, 3500);
     if(fx.includes('clay')) setTimeout(()=>{ setRenderMode('clay'); document.title='fx:clay-on'; }, 4500);

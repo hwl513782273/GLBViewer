@@ -62,6 +62,7 @@ struct GLBViewerApp: App {
                             DispatchQueue.main.asyncAfter(deadline: .now() + sec, execute: f)
                         }
                         if parts.contains("skeleton") { later(2.5) { state.bridge?.setSkeleton(true) } }
+                        if parts.contains("anchor") { later(3.0) { state.bridge?.setAnchor(true) } }
                         if parts.contains("flat") { later(3.5) { state.bridge?.setFlat(true) } }
                         // v1.4：渲染模式验收（tex/nolight/clay/wire 任一）
                         if let mode = parts.first(where: { ["tex","nolight","clay","wire"].contains($0) }) {

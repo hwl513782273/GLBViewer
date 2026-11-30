@@ -228,6 +228,8 @@ final class ViewerBridge: NSObject, WKScriptMessageHandler {
     // v1.1：棱角/骨骼/光照。光照一次传全量 JSON（对象字面量），JS 侧 Object.assign 合并
     func setFlat(_ on: Bool) { eval("window.viewer.setFlat(\(on))") }
     func setSkeleton(_ on: Bool) { eval("window.viewer.setSkeleton(\(on))") }
+    // v1.4.1 轨迹锚点可视化开关（App 自动化/未来 UI 用）
+    func setAnchor(_ on: Bool) { eval("window.viewer.setAnchor(\(on))") }
     func setLight(_ json: String) { eval("window.viewer.setLight(\(json))") }
 
     func screenshot() {
