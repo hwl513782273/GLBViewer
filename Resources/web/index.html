@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<!-- GLB查看器 内核页面（three.js r147 UMD，离线单页）
+     用途：加载 GLB 模型/特效、播放动画、多模型叠加、截图
+     v1.4：全新专业版 UI——顶栏（文件名/动画下拉/渲染模式/环境EV）、
+           右侧信息栏（文件统计 + 材质贴图编辑）、底部工具条、左下轴 gizmo、快捷键
+     调用时机：由 Swift 通过 loadFileURL 打开；Swift 经 window.viewer.* 下发指令，
+     页面经 window.webkit.messageHandlers.viewer 上报事件（ready/loaded/screenshot/nav/status） -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1c2026;font-family:-apple-system,"PingFang SC",sans-serif;color:#e8eaee;
+            user-select:none;-webkit-user-select:none;}
+  #cv{display:block;width:100%;height:100%;}
+  /* ---------- 通用胶囊控件 ---------- */
+  .pill{background:rgba(245,246,250,.95);color:#2a2d33;border:0;border-radius:8px;font-size:12px;
+        padding:5px 10px;cursor:pointer;display:flex;align-items:center;gap:6px;
+        box-shadow:0 2px 8px rgba(0,0,0,.35);}
+  .pill:hover{background:#fff;}
+  .pill.on{background:#3478f6;color:#fff;}
+  .pill.dark{background:rgba(30,33,40,.92);color:#d7dbe2;border:1px solid #3a3f4a;}
+  .pill.dark:hover{background:rgba(48,52,62,.95);}
+  .pill.dark.on{background:#3478f6;color:#fff;border-color:#3478f6;}
+  select.pill{appearance:none;-webkit-appearance:none;max-width:300px;}
+  select.pill option{color:#222;background:#fff;}
+  /* ---------- 顶栏 ---------- */
+  #topbar{position:fixed;top:0;left:0;right:0;display:flex;flex-direction:column;align-items:center;
+          pointer-events:none;z-index:20;}
+  #topbar>div{display:flex;gap:10px;align-items:center;margin-top:10px;pointer-events:auto;}
+  #title{font-size:13px;font-weight:600;padding:6px 16px;}
+  #title span{font-weight:400;color:#8a8f99;font-size:11px;margin-left:8px;}
+  /* 左上信息按钮 / 右上关闭 */
+  .corner{position:fixed;top:12px;z-index:30;width:30px;height:30px;border-radius:8px;border:0;
+          background:rgba(30,33,40,.9);color:#cfd3da;font-size:14px;cursor:pointer;}
+  .corner:hover{background:rgba(52,58,70,.95);}
+  #btn-info{left:12px;} #btn-hide{right:12px;}
+  /* 场景模型浮层（点 ℹ 弹出） */
+  #scenecard{position:fixed;top:50px;left:12px;width:260px;max-height:46vh;overflow-y:auto;z-index:40;
+             background:rgba(24,26,32,.96);border:1px solid #3a3f4a;border-radius:12px;padding:10px;font-size:12px;
+             box-shadow:0 6px 24px rgba(0,0,0,.5);display:none;}
+  #scenecard h4{margin:2px 0 6px;color:#8ab4ff;font-size:12px;}
+  .mrow{display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px solid #2c3038;}
+  .mrow label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;}
+  .mrow label.on{color:#8ab4ff;}
+  .mrow button{background:#3a3f4a;color:#eee;border:0;border-radius:5px;font-size:11px;padding:2px 7px;cursor:pointer;}
+  /* ---------- 右侧信息栏 ---------- */
+  #infopanel{position:fixed;top:54px;right:12px;bottom:64px;width:288px;z-index:15;
+             background:rgba(22,24,30,.94);border:1px solid #363b46;border-radius:14px;
+             overflow-y:auto;padding:12px;font-size:12px;box-shadow:0 6px 24px rgba(0,0,0,.5);}
+  #infopanel h4{margin:10px 0 6px;font-size:12px;color:#e8eaee;display:flex;align-items:center;gap:4px;}
+  #infopanel h4:first-child{margin-top:0;}
+  #infopanel h4::before{content:"▾";color:#8a8f99;font-size:10px;}
+  .irow{display:flex;justify-content:space-between;align-items:center;padding:3px 0;gap:8px;}
+  .irow .k{color:#9aa0ab;flex-shrink:0;}
+  .irow .v{color:#e8eaee;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px;}
+  .irow .v input{background:#2a2e38;border:1px solid #3a3f4a;color:#d7dbe2;border-radius:6px;
+                 font-size:11px;padding:3px 8px;width:170px;user-select:text;-webkit-user-select:text;}
+  .irow .v input:focus{outline:none;border-color:#3478f6;}
+  .sec{border-top:1px solid #2c3038;margin-top:10px;padding-top:8px;}
+  /* 材质选择行 */
+  #matSelWrap{display:flex;gap:6px;align-items:center;margin-bottom:6px;}
+  #matSel{flex:1;min-width:0;}
+  .navbtn{width:26px;height:26px;border-radius:7px;border:1px solid #3a3f4a;background:#2a2e38;color:#cfd3da;
+          cursor:pointer;font-size:12px;flex-shrink:0;}
+  .navbtn:hover{background:#3a3f4a;}
+  /* 滑杆行 */
+  .srow{padding:3px 0;}
+  .srow .lab{display:flex;justify-content:space-between;color:#9aa0ab;margin-bottom:2px;}
+  .srow .lab .val{color:#e8eaee;font-variant-numeric:tabular-nums;}
+  .srow input[type=range]{width:100%;height:14px;accent-color:#3478f6;}
+  .srow.off{opacity:.4;pointer-events:none;}
+  /* 贴图缩略图 */
+  #texbox{display:flex;gap:8px;align-items:flex-start;margin-top:4px;}
+  #texThumb{width:56px;height:56px;border-radius:8px;background:#2a2e38 center/cover no-repeat;
+            border:1px solid #3a3f4a;flex-shrink:0;cursor:pointer;}
+  #texMeta{flex:1;min-width:0;font-size:11px;color:#9aa0ab;display:flex;flex-direction:column;gap:2px;}
+  #texMeta .nm{color:#e8eaee;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  #texbox input[type=checkbox]{accent-color:#3478f6;}
+  #btnResetTex{width:100%;margin-top:8px;justify-content:center;}
+  .foot{color:#7a8089;font-size:10px;margin-top:8px;text-align:center;}
+  .swatch{width:14px;height:14px;border-radius:4px;border:1px solid #555;vertical-align:-2px;}
+  /* ---------- 底部工具条 ---------- */
+  #botbar{position:fixed;bottom:34px;left:0;right:0;display:flex;justify-content:center;gap:12px;
+          pointer-events:none;z-index:20;}
+  #botbar .grp{display:flex;gap:6px;align-items:center;background:rgba(22,24,30,.92);border:1px solid #363b46;
+               border-radius:12px;padding:6px 8px;pointer-events:auto;box-shadow:0 4px 16px rgba(0,0,0,.45);}
+  .tbtn{background:transparent;border:0;color:#d7dbe2;font-size:12px;padding:4px 8px;border-radius:7px;cursor:pointer;
+        display:flex;align-items:center;gap:5px;}
+  .tbtn:hover{background:#2e333e;}
+  .tbtn.on{background:#3478f6;color:#fff;}
+  #botbar label{display:flex;align-items:center;gap:4px;font-size:12px;color:#d7dbe2;cursor:pointer;}
+  #botbar input[type=checkbox]{accent-color:#3478f6;}
+  /* ---------- 光照浮层 ---------- */
+  #lightcard{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);width:270px;z-index:40;
+             background:rgba(24,26,32,.97);border:1px solid #3a3f4a;border-radius:12px;padding:12px;font-size:12px;
+             box-shadow:0 6px 24px rgba(0,0,0,.5);display:none;}
+  #lightcard h4{margin:0 0 8px;color:#8ab4ff;font-size:12px;}
+  /* ---------- 左下轴 gizmo / 提示条 ---------- */
+  #gizmo{position:fixed;left:14px;bottom:40px;width:64px;height:64px;z-index:10;pointer-events:none;}
+  #hints{position:fixed;bottom:0;left:0;right:0;height:26px;line-height:26px;text-align:center;
+         color:#8a8f99;font-size:11px;z-index:10;pointer-events:none;
+         background:linear-gradient(transparent, rgba(16,18,22,.8));}
+  /* 状态条（Swift 下发的加载信息） */
+  #hud{position:fixed;top:52px;left:12px;z-index:25;max-width:420px;color:#c9ced8;font-size:11px;
+       background:rgba(22,24,30,.85);border:1px solid #3a3f4a;border-radius:8px;padding:5px 10px;
+       pointer-events:none;display:none;}
+  #empty{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);color:#777;font-size:14px;text-align:center;pointer-events:none;}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="empty">拖入 GLB 文件，或从左侧素材列表点击一个 .glb 加载<br>点击 = 替换加载　⌘点击 = 叠加到场景　←/→ = 切换资产</div>
+
+<!-- 左上：场景模型按钮　右上：收起信息栏 -->
+<button class="corner" id="btn-info" title="场景模型列表">ⓘ</button>
+<button class="corner" id="btn-hide" title="显示/隐藏信息栏 (M)">✕</button>
+<div id="scenecard"><h4>场景模型</h4><div id="mlist"></div></div>
+<div id="hud"></div>
+
+<!-- 顶栏：文件名 + 动画下拉 + 渲染模式 + 环境EV -->
+<div id="topbar">
+  <div><div class="pill" id="title">GLB查看器</div></div>
+  <div>
+    <select class="pill" id="clipSel" title="选择动画片段"><option value="-1">（无动画）</option></select>
+    <div style="display:flex;gap:4px;background:rgba(245,246,250,.95);border-radius:8px;padding:2px;
+                box-shadow:0 2px 8px rgba(0,0,0,.35);" id="modeGrp">
+      <button class="pill on" data-mode="tex" style="box-shadow:none;">贴图</button>
+      <button class="pill" data-mode="nolight" style="box-shadow:none;">无光</button>
+      <button class="pill" data-mode="clay" style="box-shadow:none;">素模</button>
+      <button class="pill" data-mode="wire" style="box-shadow:none;">线框</button>
+    </div>
+    <select class="pill" id="envSel" title="环境预设">
+      <option value="indoor">室内</option><option value="studio">影棚</option>
+      <option value="night">夜景</option><option value="transparent">透明（截图用）</option>
+    </select>
+    <div class="pill dark" id="evBox" style="cursor:default;">
+      <button class="tbtn" id="evMinus" style="padding:0 4px;">−</button>
+      <span id="evVal">室内 · 0.0 EV</span>
+      <button class="tbtn" id="evPlus" style="padding:0 4px;">＋</button>
+    </div>
+  </div>
+</div>
+
+<!-- 右侧信息栏 -->
+<div id="infopanel">
+  <h4>当前文件基本信息</h4>
+  <div id="fileInfo"></div>
+  <div class="sec"></div>
+  <h4>材质与贴图</h4>
+  <div id="matSelWrap">
+    <button class="navbtn" id="matPrev">‹</button>
+    <select class="pill" id="matSel" style="background:rgba(30,33,40,.92);color:#d7dbe2;border:1px solid #3a3f4a;">
+      <option>（无材质）</option></select>
+    <button class="navbtn" id="matNext">›</button>
+  </div>
+  <div id="matProps"></div>
+  <div id="texWrap" style="display:none;">
+    <div id="texbox">
+      <div id="texThumb" title="当前材质的基础颜色贴图"></div>
+      <div id="texMeta">
+        <span class="nm" id="texName">基础颜色</span>
+        <span id="texSize"></span>
+        <label style="display:flex;align-items:center;gap:5px;color:#d7dbe2;">
+          <input type="checkbox" id="texOn" checked>启用贴图</label>
+      </div>
+    </div>
+    <button class="pill dark" id="btnResetTex">重置贴图开关</button>
+  </div>
+  <div class="foot">仅影响当前预览，不修改模型文件。</div>
+</div>
+
+<!-- 底部工具条 -->
+<div id="botbar">
+  <div class="grp">
+    <button class="tbtn" id="btnCam" title="回到默认视角">↺ 重置视角</button>
+    <label><input type="checkbox" id="ckRot">自动旋转</label>
+    <label><input type="checkbox" id="ckGrid" checked>网格</label>
+    <label><input type="checkbox" id="ckSkel">显示骨骼</label>
+  </div>
+  <div class="grp">
+    <label><input type="checkbox" id="ckFlat">棱角</label>
+    <label><input type="checkbox" id="ckLoop" checked>循环</label>
+    <select class="tbtn" id="spdSel" title="播放倍速" style="background:#2a2e38;border-radius:7px;">
+      <option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="1" selected>1x</option>
+      <option value="1.5">1.5x</option><option value="2">2x</option>
+    </select>
+    <button class="tbtn" id="btnLight" title="自定义光源">☀ 光照</button>
+    <button class="tbtn" id="btnShot" title="导出 PNG 截图">📷 截图</button>
+    <button class="tbtn" id="btnClear" title="清空场景">🗑</button>
+  </div>
+</div>
+
+<!-- 光照浮层（v1.1 功能保留，改为页内浮层） -->
+<div id="lightcard">
+  <h4>光照调节</h4>
+  <div class="srow"><div class="lab"><span>主光</span><span class="val" id="lvKey">1.10</span></div>
+    <input type="range" id="lKey" min="0" max="3" step="0.05" value="1.1"></div>
+  <div class="srow"><div class="lab"><span>环境光</span><span class="val" id="lvAmb">0.60</span></div>
+    <input type="range" id="lAmb" min="0" max="2" step="0.05" value="0.6"></div>
+  <div class="srow"><div class="lab"><span>补光</span><span class="val" id="lvFill">0.40</span></div>
+    <input type="range" id="lFill" min="0" max="2" step="0.05" value="0.4"></div>
+  <label style="display:flex;align-items:center;gap:5px;margin:6px 0;">
+    <input type="checkbox" id="lFollow" checked>跟随相机</label>
+  <div class="srow"><div class="lab"><span>方位角</span><span class="val" id="lvAz">45°</span></div>
+    <input type="range" id="lAz" min="0" max="360" step="1" value="45"></div>
+  <div class="srow"><div class="lab"><span>仰角</span><span class="val" id="lvEl">50°</span></div>
+    <input type="range" id="lEl" min="10" max="89" step="1" value="50"></div>
+  <button class="pill dark" id="lReset" style="width:100%;justify-content:center;margin-top:8px;">恢复默认</button>
+</div>
+
+<canvas id="gizmo" width="128" height="128"></canvas>
+<div id="hints">按 ← 或 → 切换资产 · 空格 暂停/播放 · M 显隐信息栏 · 左键拖动旋转 · 滚轮缩放 · 右键平移</div>
+
+<script src="three.min.js"></script>
+<script src="GLTFLoader.js"></script>
+<script src="OrbitControls.js"></script>
+<script>
+"use strict";
+/* ============ 渲染基础 ============ */
+const canvas = document.getElementById('cv');
+const renderer = new THREE.WebGLRenderer({canvas, antialias:true, alpha:true, preserveDrawingBuffer:true});
+renderer.setPixelRatio(window.devicePixelRatio||1);
+renderer.outputEncoding = THREE.sRGBEncoding;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;   // v1.4：电影色调映射，EV 曝光调节的基础
+renderer.toneMappingExposure = 1;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 5000);
+camera.position.set(3, 2, 5);
+const controls = new THREE.OrbitControls(camera, canvas);
+controls.enableDamping = true; controls.dampingFactor = 0.08;
+controls.autoRotateSpeed = 2.5;
+/* 灯光：环境光 + 主光 + 补光，全部参数可由「光照浮层」实时调节 */
+const hemi = new THREE.HemisphereLight(0xffffff, 0x444466, 0.6); scene.add(hemi);
+const key = new THREE.DirectionalLight(0xffffff, 1.1); key.position.set(5,8,6); scene.add(key);
+const fill = new THREE.DirectionalLight(0x8899ff, 0.4); fill.position.set(-6,3,-5); scene.add(fill);
+/* 光照面板状态：key=主光 amb=环境光 fill=补光 az/el=固定模式的方位角/仰角 follow=跟随相机 */
+const lightState = { key:1.1, amb:0.6, az:45, el:50, fill:0.4, follow:true };
+function applyLight(){
+  hemi.intensity = lightState.amb;
+  key.intensity  = lightState.key;
+  fill.intensity = lightState.fill;
+  if(!lightState.follow){
+    /* 固定模式：按方位角/仰角球坐标摆放主光，补光放反方向低位 */
+    const az = lightState.az*Math.PI/180, el = lightState.el*Math.PI/180, r = 10;
+    key.position.set(r*Math.cos(el)*Math.sin(az), r*Math.sin(el), r*Math.cos(el)*Math.cos(az));
+    fill.position.set(-key.position.x, Math.abs(key.position.y)*0.5, -key.position.z);
+  }
+}
+applyLight();
+/* 地面网格：可开关的参考系 */
+const grid = new THREE.GridHelper(20, 40, 0x5566aa, 0x333a4a);
+grid.visible = true; scene.add(grid);
+
+/* 环境预设：v1.4 顶栏下拉。透明模式供截图导出 */
+const ENVS = {
+  indoor:  {bg:0x1c2026, key:1.1, amb:0.6, fill:0.4, name:'室内'},
+  studio:  {bg:0xe8e8ec, key:1.7, amb:0.95, fill:0.6, name:'影棚'},
+  night:   {bg:0x0a0c10, key:0.5, amb:0.25, fill:0.15, name:'夜景'},
+  transparent:{bg:null, key:1.1, amb:0.6, fill:0.4, name:'透明'}
+};
+let curEnv = 'indoor', ev = 0;
+function applyEnv(){
+  const e = ENVS[curEnv]; if(!e) return;
+  lightState.key = e.key; lightState.amb = e.amb; lightState.fill = e.fill;
+  applyLight(); syncLightUI();
+  if(e.bg === null){ renderer.setClearColor(0x000000,0); scene.background = null; }
+  else { const c = new THREE.Color(e.bg); renderer.setClearColor(c,1); scene.background = c; }
+  renderer.toneMappingExposure = Math.pow(2, ev);   // EV 曝光：+1 = 亮度翻倍
+  $('evVal').textContent = `${e.name} · ${ev>=0?'+':''}${ev.toFixed(1)} EV`;
+}
+
+function resize(){
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w,h,false);
+  camera.aspect = w/h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+/* ============ 模型管理（多模型叠加） ============ */
+const models = new Map();      // id -> {group, mixer, actions, clips, visible, name, meta, origMats?...}
+let activeId = null;           // 当前选中模型（右侧信息栏针对它）
+const clock = new THREE.Clock();
+let timeScale = 1.0, paused = false, loopOn = true;
+const loader = new THREE.GLTFLoader();
+const pendingTex = new Map();  // 模型id → 贴图payload（Swift 先发 setTexPayload 再发 addModel，parse 完成后取出应用）
+const pendingAnim = new Map(); // 模型id → 特效动画payload（v1.3，Unity AnimationClip 解出的位移轨迹）
+const report = m => window.webkit && window.webkit.messageHandlers.viewer.postMessage(m);
+const $ = id => document.getElementById(id);
+const empty = $('empty'), hud = $('hud');
+
+function fitCamera(obj){
+  /* 包围盒取中：模型居中并按尺寸自适应相机距离 */
+  const box = new THREE.Box3().setFromObject(obj);
+  if(box.isEmpty()) return;
+  const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+  const maxDim = Math.max(size.x,size.y,size.z) || 1;
+  const dist = maxDim * 2.2;
+  controls.target.copy(center);
+  camera.position.set(center.x + dist*0.7, center.y + dist*0.5, center.z + dist*0.7);
+  camera.near = maxDim/100; camera.far = maxDim*100;
+  camera.updateProjectionMatrix();
+  controls.update();
+  grid.scale.setScalar(Math.max(maxDim/10, 0.01));
+}
+
+function countGeom(o){
+  let v=0,t=0;
+  o.traverse(c=>{ if(c.isMesh && c.geometry){
+    const g=c.geometry, p=g.attributes.position;
+    if(p) v += p.count;
+    t += g.index ? g.index.count/3 : p.count/3;
+  }});
+  return {v,t};
+}
+
+/* ============ v1.4 渲染模式（贴图/无光/素模/线框） ============ */
+let renderMode = 'tex';
+/* 素模共享材质：全场一个灰模，便于看形体 */
+const CLAY = new THREE.MeshStandardMaterial({color:0xa8adb8, roughness:0.8, metalness:0.05, side:THREE.DoubleSide});
+function basicCloneFor(m, orig){
+  /* 无光模式：把原 PBR 材质换成只保留贴图/透明度的 MeshBasicMaterial（不受灯光影响） */
+  if(!m.basicCache) m.basicCache = new Map();
+  if(m.basicCache.has(orig)) return m.basicCache.get(orig);
+  const c = new THREE.MeshBasicMaterial({
+    map: orig.map || null, transparent: orig.transparent, alphaTest: orig.alphaTest,
+    side: orig.side, opacity: orig.opacity, color: orig.color.clone()
+  });
+  if(orig.map){ c.map = orig.map; }
+  m.basicCache.set(orig, c);
+  return c;
+}
+function matsForMesh(m, c){
+  /* 按 renderMode 决定 mesh 该用的材质数组（origMats 为兜底/贴图完成后的原始材质） */
+  const orig = c.userData.origMats || (Array.isArray(c.material)?c.material:[c.material]);
+  if(renderMode==='tex' || renderMode==='wire') return orig;
+  if(renderMode==='nolight') return orig.map(x=>basicCloneFor(m,x));
+  return CLAY;   // clay
+}
+function setRenderMode(mode){
+  renderMode = mode;
+  models.forEach(m=>{
+    m.group.traverse(c=>{
+      if(!c.isMesh) return;
+      const mats = matsForMesh(m,c);
+      /* 素模共享一个材质；其他模式按原始材质数决定单/数组形式（多材质 mesh 不能只给第一个） */
+      if(mats === CLAY){ c.material = CLAY; }
+      else {
+        const orig = c.userData.origMats || mats;
+        c.material = (orig.length === 1) ? mats[0] : mats;
+      }
+      /* 线框模式开关当前材质的 wireframe；其他模式确保关闭 */
+      (Array.isArray(c.material)?c.material:[c.material]).forEach(mt=>{
+        if(mt && 'wireframe' in mt) mt.wireframe = (renderMode==='wire');
+      });
+    });
+  });
+  document.querySelectorAll('#modeGrp .pill').forEach(b=>b.classList.toggle('on', b.dataset.mode===mode));
+  if(mode==='tex'||mode==='wire') models.forEach(m=>m.group.traverse(c=>{
+    if(c.isMesh)(Array.isArray(c.material)?c.material:[c.material]).forEach(mt=>{ if(mt&&'flatShading' in mt){ mt.flatShading=flatShading; mt.needsUpdate=true; }});
+  }));
+  renderMatPanel();
+}
+
+/* ============ v1.4 材质清单与编辑 ============ */
+/* 收集当前激活模型「当前可见」的材质（按遍历序，含每个材质覆盖的 mesh 数） */
+function matListOf(id){
+  const m = models.get(id); if(!m) return [];
+  if(renderMode==='clay') return [{mat:CLAY, meshCount:(function(n){let k=0;m.group.traverse(c=>{if(c.isMesh)k++;});return k;})(), name:'素模'}];
+  const list=[]; const seen=new Map();
+  m.group.traverse(c=>{
+    if(!c.isMesh) return;
+    (Array.isArray(c.material)?c.material:[c.material]).forEach(mt=>{
+      if(!mt) return;
+      if(!seen.has(mt)){ const e={mat:mt, meshCount:0, name:mt.name||''}; seen.set(mt,e); list.push(e); }
+      seen.get(mt).meshCount++;
+    });
+  });
+  list.forEach((e,i)=>{ if(!e.name) e.name = `（材质 ${i+1}）`; });
+  return list;
+}
+/* 懒快照：第一次改材质/贴图前把原始状态存下来，「重置贴图开关」恢复到这一刻 */
+function snapOf(m){
+  if(!m.matSnap){
+    m.matSnap = new Map();
+    m.group.traverse(c=>{
+      if(!c.isMesh) return;
+      (c.userData.origMats||[]).forEach(mt=>{
+        if(!mt || m.matSnap.has(mt)) return;
+        m.matSnap.set(mt, { map:mt.map, color:mt.color.clone(), opacity:mt.opacity,
+          metalness:mt.metalness, roughness:mt.roughness, side:mt.side,
+          transparent:mt.transparent, alphaTest:mt.alphaTest });
+      });
+    });
+  }
+  return m.matSnap;
+}
+function setMatProp(idx, prop, val){
+  const m = activeId!=null?models.get(activeId):null; if(!m) return;
+  snapOf(m);
+  const e = matListOf(activeId)[idx]; if(!e) return;
+  const mt = e.mat;
+  if(prop==='color') mt.color.set(val);
+  else if(prop==='opacity'){ mt.opacity=val; mt.transparent = val<1 || mt.transparent; }
+  else if(prop==='metalness'){ mt.metalness=val; }
+  else if(prop==='roughness'){ mt.roughness=val; }
+  else if(prop==='doubleSide'){ mt.side = val?THREE.DoubleSide:THREE.FrontSide; }
+  mt.needsUpdate = true;
+  renderMatPanel();
+}
+function setMapEnabled(idx, on){
+  const m = activeId!=null?models.get(activeId):null; if(!m) return;
+  snapOf(m);
+  const e = matListOf(activeId)[idx]; if(!e) return;
+  const mt = e.mat;
+  let snap = m.matSnap.get(mt);
+  /* 无光模式下编辑的是 Basic 克隆——贴图快照存在原材质上，反查克隆的源头材质 */
+  if(!snap && m.basicCache){
+    for(const [orig, clone] of m.basicCache.entries()){
+      if(clone === mt){ snap = m.matSnap.get(orig); break; }
+    }
+  }
+  mt.map = on ? (snap ? snap.map : null) : null;
+  mt.needsUpdate = true;
+  renderMatPanel();
+}
+function resetTextures(){
+  const m = activeId!=null?models.get(activeId):null; if(!m) return;
+  const snap = snapOf(m);
+  snap.forEach((s,mt)=>{
+    mt.map=s.map; mt.color.copy(s.color); mt.opacity=s.opacity; mt.metalness=s.metalness;
+    mt.roughness=s.roughness; mt.side=s.side; mt.transparent=s.transparent; mt.alphaTest=s.alphaTest;
+    mt.needsUpdate=true;
+  });
+  /* 无光克隆是按原材质缓存的，贴图状态变了必须重建，否则克隆还是旧贴图 */
+  m.basicCache = new Map();
+  if(renderMode==='nolight') setRenderMode('nolight');
+  renderMatPanel();
+  showHud('已恢复加载时的材质与贴图状态');
+}
+/* 贴图缩略图：把 map.image 画进 112px 离屏 canvas 转 dataURL */
+function texThumbURL(map){
+  try{
+    const img = map.image; if(!img || !img.width) return '';
+    const c = document.createElement('canvas'); c.width=c.height=112;
+    const x = c.getContext('2d');
+    const s = Math.min(112/img.width, 112/img.height);
+    const w=img.width*s, h=img.height*s;
+    x.drawImage(img, (112-w)/2, (112-h)/2, w, h);
+    return c.toDataURL('image/png');
+  }catch(e){ return ''; }
+}
+
+/* ============ v1.4 右侧信息栏渲染 ============ */
+let curMatIdx = 0;
+function renderFileInfo(){
+  const m = activeId!=null?models.get(activeId):null;
+  const box = $('fileInfo');
+  if(!m){ box.innerHTML=''; return; }
+  const {v,t} = countGeom(m.group);
+  let mats=0, meshes=0, bones=0;
+  const seen=new Set();
+  m.group.traverse(c=>{
+    if(c.isMesh){ meshes++; (Array.isArray(c.material)?c.material:[c.material]).forEach(mt=>{ if(mt&&!seen.has(mt)){seen.add(mt);mats++;} }); }
+    if(c.isBone) bones++;
+  });
+  const meta = m.meta||{};
+  const rows = [
+    ['大小', meta.size||'—'], ['后缀', 'GLB'],
+    ['面数', Math.round(t).toLocaleString()], ['顶点数', v.toLocaleString()],
+    ['材质数', mats], ['网格数', meshes], ['骨骼数', bones],
+    ['动画片段数', m.clips.length], ['添加日期', meta.date||'—'],
+  ];
+  box.innerHTML = rows.map(r=>
+    `<div class="irow"><span class="k">${r[0]}</span><span class="v">${r[1]}</span></div>`).join('')
+    + `<div class="irow"><span class="k">本地路径</span><span class="v"><input readonly value="${(meta.path||m.name).escapedHTML()}" title="${(meta.path||m.name).escapedHTML()}"></span></div>`;
+}
+String.prototype.escapedHTML = function(){ return this.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'); };
+
+function renderMatPanel(){
+  const m = activeId!=null?models.get(activeId):null;
+  const sel=$('matSel'), props=$('matProps'), texWrap=$('texWrap');
+  if(!m){ sel.innerHTML='<option>（无材质）</option>'; props.innerHTML=''; texWrap.style.display='none'; return; }
+  const list = matListOf(activeId);
+  if(curMatIdx >= list.length) curMatIdx = Math.max(0, list.length-1);
+  sel.innerHTML = list.map((e,i)=>`<option value="${i}"${i===curMatIdx?' selected':''}>${i+1}. ${e.name.escapedHTML()} · ${e.meshCount}个网格</option>`).join('')
+                  || '<option>（无材质）</option>';
+  const e = list[curMatIdx];
+  if(!e){ props.innerHTML=''; texWrap.style.display='none'; return; }
+  const mt = e.mat;
+  const isBasic = mt.isMeshBasicMaterial===true;
+  const c = mt.color, rgb = `rgb(${Math.round(c.r*255)},${Math.round(c.g*255)},${Math.round(c.b*255)})`;
+  const hex = '#'+c.getHexString();
+  const typeName = isBasic ? '无光材质' : (mt.isMeshPhysicalMaterial ? '物理材质' : 'PBR 材质');
+  props.innerHTML = `
+    <div class="irow"><span class="k">材质类型</span><span class="v">${typeName}</span></div>
+    <div class="irow"><span class="k">基础颜色</span><span class="v">
+      <span class="swatch" style="background:${hex}"></span>&nbsp;${rgb}</span></div>
+    <div class="srow"><div class="lab" style="display:none"></div>
+      <input type="color" id="mColor" value="${hex}" style="width:100%;height:20px;background:none;border:0;cursor:pointer;"></div>
+    <div class="srow"><div class="lab"><span>不透明度</span><span class="val">${mt.opacity.toFixed(2)}</span></div>
+      <input type="range" id="mOp" min="0" max="1" step="0.01" value="${mt.opacity}"></div>
+    <div class="srow ${isBasic?'off':''}"><div class="lab"><span>金属度</span><span class="val">${(mt.metalness??0).toFixed(2)}</span></div>
+      <input type="range" id="mMet" min="0" max="1" step="0.01" value="${mt.metalness??0}" ${isBasic?'disabled':''}></div>
+    <div class="srow ${isBasic?'off':''}"><div class="lab"><span>粗糙度</span><span class="val">${(mt.roughness??0).toFixed(2)}</span></div>
+      <input type="range" id="mRou" min="0" max="1" step="0.01" value="${mt.roughness??0}" ${isBasic?'disabled':''}></div>
+    <label class="irow" style="cursor:pointer;"><span class="k">双面渲染</span>
+      <input type="checkbox" id="mDs" ${mt.side===THREE.DoubleSide?'checked':''} style="accent-color:#3478f6;"></label>`;
+  $('mColor').oninput = ev2=>setMatProp(curMatIdx,'color',ev2.target.value);
+  $('mOp').oninput = ev2=>setMatProp(curMatIdx,'opacity',parseFloat(ev2.target.value));
+  $('mMet').oninput = ev2=>setMatProp(curMatIdx,'metalness',parseFloat(ev2.target.value));
+  $('mRou').oninput = ev2=>setMatProp(curMatIdx,'roughness',parseFloat(ev2.target.value));
+  $('mDs').onchange = ev2=>setMatProp(curMatIdx,'doubleSide',ev2.target.checked);
+  /* 贴图块：按「快照里是否有贴图」判断显隐（不能按当前 mt.map——关掉启用后 map=null，
+     若按 map 判断整块会消失，开关就永远开不回来了）；勾选状态才反映当前启用与否 */
+  const snapNow = m.matSnap ? m.matSnap.get(mt) : null;
+  let knownMap = mt.map || (snapNow && snapNow.map);
+  /* 无光模式：克隆材质的贴图快照在原材质上，反查 */
+  if(!knownMap && !m.matSnap?.has(mt) && m.basicCache){
+    for(const [orig, clone] of m.basicCache.entries()){
+      if(clone === mt){ const s = m.matSnap?.get(orig); if(s && s.map) knownMap = s.map; break; }
+    }
+  }
+  if(knownMap && knownMap.image && knownMap.image.width){
+    texWrap.style.display='';
+    $('texThumb').style.backgroundImage = `url(${texThumbURL(knownMap)})`;
+    $('texSize').textContent = `已加载 · ${knownMap.image.width} × ${knownMap.image.height}`;
+    $('texOn').checked = !!mt.map;   // 当前 map 是否生效
+  } else {
+    texWrap.style.display='none';
+  }
+}
+$('matSel').onchange = e=>{ curMatIdx = parseInt(e.target.value)||0; renderMatPanel(); };
+$('matPrev').onclick = ()=>{ const n=matListOf(activeId).length; if(n){ curMatIdx=(curMatIdx+n-1)%n; renderMatPanel(); } };
+$('matNext').onclick = ()=>{ const n=matListOf(activeId).length; if(n){ curMatIdx=(curMatIdx+1)%n; renderMatPanel(); } };
+$('texOn').onchange = e=>setMapEnabled(curMatIdx, e.target.checked);
+$('btnResetTex').onclick = resetTextures;
+
+/* ============ 模型加载 ============ */
+function addModel(id, name, b64, meta){
+  /* base64 → ArrayBuffer → GLTFLoader.parse（绕开 file:// fetch 限制）；meta={path,size,date} */
+  const bin = Uint8Array.from(atob(b64), c=>c.charCodeAt(0)).buffer;
+  loader.parse(bin, '', gltf=>{
+    if(models.has(id)) removeModel(id);                 // 同名重载
+    const g = gltf.scene;
+    /* ★先记材质名再兜底替换：v1.1 的 fallback 是无名材质，直接替换会丢掉匹配贴图用的材质名 */
+    g.traverse(c=>{
+      if(c.isMesh){
+        const ms = Array.isArray(c.material)?c.material:[c.material];
+        c.userData.matNames = ms.map(m=>(m && m.name) ? m.name.replace(/ \d+$/,'') : '');
+      }
+    });
+    /* 无材质模型兜底：新世纪解包 glb 只有裸几何（material=None），
+       统一换成灰蓝观感材质 + 双面渲染，形体更可读；有贴图的材质保持原样 */
+    const fallback = new THREE.MeshStandardMaterial({
+      color: 0x9fb6d9, roughness: 0.75, metalness: 0.05, side: THREE.DoubleSide
+    });
+    g.traverse(c=>{
+      if(c.isMesh){
+        /* 解包 glb 普遍无法线属性 → 实测材质渲染全黑，补算法线兜底 */
+        if(!c.geometry.attributes.normal) c.geometry.computeVertexNormals();
+        /* GLTFLoader 对无材质 primitive 会塞共享白色默认材质，须按「无贴图+纯白」识别替换 */
+        const isBlank = m => m && m.isMeshStandardMaterial && !m.map && !m.normalMap && !m.roughnessMap
+                          && !m.metalnessMap && !m.emissiveMap && !m.alphaMap && !m.vertexColors
+                          && m.color.getHex() === 0xffffff;
+        if(!c.material) c.material = fallback;
+        else if(Array.isArray(c.material)) c.material.forEach((m,i)=>{ c.material[i] = isBlank(m) ? fallback : m; });
+        else if(isBlank(c.material)) c.material = fallback;
+        else c.material.side = THREE.DoubleSide;
+        /* 记录兜底后的原始材质（渲染模式切换/材质编辑以此为基准） */
+        c.userData.origMats = Array.isArray(c.material)?c.material.slice():[c.material];
+        /* 已开棱角模式时，新载入模型同样应用平直着色 */
+        (Array.isArray(c.material)?c.material:[c.material]).forEach(mt=>{
+          if(mt && 'flatShading' in mt && flatShading){ mt.flatShading = true; mt.needsUpdate = true; }
+        });
+      }
+    });
+    /* ============ v1.2 自动贴图 ============ */
+    /* Swift 端解析 glb 材质/mesh 名并查贴图库，命中者以 dataURL 下发（setTexPayload 先到） */
+    const tp = pendingTex.get(id); pendingTex.delete(id);
+    const texLoader = new THREE.TextureLoader();
+    let texNeed = 0, texOK = 0;   // 需要贴图的 mesh 数 / 成功贴上的 mesh 数
+    if(tp){
+      g.traverse(c=>{
+        if(!c.isMesh) return;
+        const mats = Array.isArray(c.material)?c.material:[c.material];
+        if(mats.some(m=>m && m.map)) return;        // 本来就有贴图的 mesh 不动
+        texNeed++;
+        /* 匹配键：① mesh 名（去 _lodN 后缀，本体 glb 无材质就靠它）② 材质名（兜底前已记到 userData） */
+        let url = null;
+        const base = (c.name||'').replace(/_lod\d+$/i,'');
+        if(base && tp.mesh && tp.mesh[base]) url = tp.mesh[base];
+        if(!url) for(const mn of (c.userData.matNames||[])){
+          if(mn && tp.mat && tp.mat[mn]){ url = tp.mat[mn]; break; }
+        }
+        if(url){
+          texOK++;
+          texLoader.load(url, t=>{
+            t.flipY = false;                        // glTF UV 原点在左上，与 Unity 一致
+            t.encoding = THREE.sRGBEncoding;
+            mats.forEach(m=>{
+              if(!m) return;
+              m.map = t; m.color.setHex(0xffffff);
+              m.transparent = true; m.alphaTest = 0.02;   // 特效贴图带 alpha；不透明贴图 alpha 恒 1 无副作用
+              m.needsUpdate = true;
+            });
+          });
+        }
+      });
+    }
+    /* ============ v1.3 特效动画注入 ============ */
+    /* sidecar JSON 里的位移/旋转关键帧 → three.js AnimationClip，追加进模型动画列表。
+       track 名用节点 uuid（节点名常含 @ ( ) 空格，PropertyBinding 名字解析会炸） */
+    const ap = pendingAnim.get(id); pendingAnim.delete(id);
+    let animInfo = '';
+    if(ap && ap.clips && ap.clips.length){
+      /* 重名节点唯一化：three.js track 按名字绑定只认一个，同名特效挂点(如 4 个 v_001)
+         改成 name__2/__3 后每个实例都能拿到自己的轨道 */
+      const nameCount = {};
+      g.traverse(c=>{ if(c.name){ const n=(nameCount[c.name]=(nameCount[c.name]||0)+1); if(n>1) c.name = c.name+'__'+n; } });
+      const lerpAt = (track, t) => {  // 在单分量轨上按时间线性插值取值
+        const ts = track.times;
+        if(t <= ts[0]) return track.values[0];
+        for(let i=1;i<ts.length;i++){
+          if(ts[i] >= t){
+            const a=ts[i-1], b=ts[i], f=(t-a)/Math.max(b-a,1e-9);
+            return track.values[i-1]*(1-f) + track.values[i]*f;
+          }
+        }
+        return track.values[track.values.length-1];
+      };
+      for(const clip of ap.clips){
+        try{
+          const merged = {};   // (node|prop) → 各分量轨
+          for(const t of (clip.tracks||[])){
+            const k = t.node+'|'+t.prop;
+            const m = merged[k] = merged[k] || {node:t.node, prop:t.prop, parts:{}};
+            m.parts[t.comp] = {times:t.times, values:t.values};
+          }
+          const tracks = [];
+          for(const k in merged){
+            const m = merged[k];
+            if(m.prop !== 'translation') continue;
+            /* 找出全部同名实例（唯一化后名字是 name / name__2 / name__3…），每个都建轨道 */
+            const targets = [];
+            g.traverse(c=>{ if(c.name===m.node || c.name.indexOf(m.node+'__')===0) targets.push(c); });
+            const x=m.parts[0], y=m.parts[1], z=m.parts[2];
+            if(!x || targets.length===0) continue;
+            for(const node of targets){
+              const vals=[];
+              for(let i=0;i<x.times.length;i++){
+                const t=x.times[i];
+                vals.push(x.values[i], y?lerpAt(y,t):node.position.y, z?lerpAt(z,t):node.position.z);
+              }
+              tracks.push(new THREE.VectorKeyframeTrack(node.name+'.position', x.times, vals));
+            }
+          }
+          if(tracks.length){
+            const c = new THREE.AnimationClip(clip.name, clip.duration || undefined, tracks);
+            gltf.animations.push(c);
+          }
+        }catch(e){ console.warn('特效动画构造失败', e); }
+      }
+      if(gltf.animations.length) animInfo = `（含特效 ${ap.clips.length} 条）`;
+    }
+    const mixer = gltf.animations.length ? new THREE.AnimationMixer(g) : null;
+    const actions = gltf.animations.map(c => mixer ? mixer.clipAction(c) : null);
+    scene.add(g);
+    models.set(id, {group:g, mixer, actions, visible:true, name, meta:meta||{},
+                    clips:gltf.animations.map(c=>({name:c.name||'动画', duration:c.duration||0})),
+                    basicCache:new Map()});
+    if(showSkeleton) addSkelFor(id, g);   // 骨骼开关开着时，新模型也叠加骨骼
+    fitCamera(g);
+    activeId = id; curMatIdx = 0;
+    empty.style.display = 'none';
+    const {v,t} = countGeom(g);
+    /* 状态条：顶点/面数/动画 + 贴图命中统计；命中不全=依赖包缺失（缺包） */
+    showHud(`「${name}」 顶点 ${v.toLocaleString()} · 三角面 ${Math.round(t).toLocaleString()} · 动画 ${gltf.animations.length} 条${animInfo}`
+      + (texNeed ? ` · 贴图 ${texOK}/${texNeed}` + (texOK<texNeed ? `（缺包 ${texNeed-texOK}）` : '') : ''));
+    renderSceneList(); renderFileInfo(); renderClipSel(); renderMatPanel();
+    if(gltf.animations.length){
+      // 自动播放：优先 stand/idle（待机动作比攻击动作更适合预览）
+      const prefer = models.get(id).clips.findIndex(n=>/^(stand|idle)/i.test(n.name));
+      playClip(id, prefer >= 0 ? prefer : 0);
+    }
+    report({type:'loaded', id, ok:true});
+  }, err=>{
+    report({type:'loaded', id, ok:false, msg:String(err && err.message || err)});
+  });
+}
+function removeModel(id){
+  const m = models.get(id); if(!m) return;
+  scene.remove(m.group);
+  if(m.skel){ scene.remove(m.skel); if(m.skel.dispose) m.skel.dispose(); }   // 骨骼辅助线一并清理
+  if(m.mixer) m.mixer.stopAllAction();
+  m.group.traverse(c=>{ if(c.isMesh){ c.geometry.dispose(); if(c.material){ (Array.isArray(c.material)?c.material:[c.material]).forEach(mt=>mt.dispose()); } }});
+  models.delete(id);
+  if(activeId===id) activeId = models.keys().next().value || null;
+  if(models.size===0){ empty.style.display=''; hud.style.display='none';
+    $('title').innerHTML='GLB查看器'; }
+  renderSceneList(); renderFileInfo(); renderClipSel(); renderMatPanel();
+}
+function setVisible(id, v){ const m=models.get(id); if(m){ m.visible=v; m.group.visible=v; if(m.skel) m.skel.visible = v && showSkeleton; renderSceneList(); } }
+function playClip(id, idx){
+  const m=models.get(id); if(!m||!m.actions[idx]) return;
+  /* 只停其他动作；目标自身 stop() 后同帧内 play() 不生效（three.js 竞态），必须避开 */
+  const a=m.actions[idx];
+  Object.values(m.actions).forEach(x=>{ if(x!==a) x.stop(); });
+  a.setLoop(loopOn?THREE.LoopRepeat:THREE.LoopOnce, loopOn?Infinity:1);
+  a.clampWhenFinished = !loopOn;
+  a.reset().play(); a.paused=false;
+  m.curClip = idx; paused=false;
+  renderClipSel(); renderSceneList();
+}
+function stopClip(id){
+  const m=models.get(id); if(!m||!m.mixer) return;
+  m.mixer.stopAllAction(); m.curClip=-1; renderClipSel();
+}
+function setSpeed(x){ timeScale=x; $('spdSel').value=String(x); }
+function setWireframe(on){ setRenderMode(on?'wire':'tex'); }
+/* 平滑/棱角着色切换：flatShading 平直法线让低模显棱角，平滑为默认（法线插值） */
+let flatShading = false;
+function setFlat(on){
+  flatShading = on;
+  models.forEach(m=>m.group.traverse(c=>{
+    if(c.isMesh)(Array.isArray(c.material)?c.material:[c.material]).forEach(mt=>{
+      if(mt && 'flatShading' in mt){ mt.flatShading=on; mt.needsUpdate=true; }
+    });
+  }));
+}
+/* 骨骼显示：SkeletonHelper 把骨骼关节画成彩色线段叠加在模型上 */
+let showSkeleton = false;
+function addSkelFor(id, obj){
+  const m = models.get(id); if(!m || m.skel) return;
+  const sk = new THREE.SkeletonHelper(obj);
+  scene.add(sk); m.skel = sk;
+}
+function setSkeleton(on){
+  showSkeleton = on;
+  models.forEach((m,id)=>{
+    if(on) addSkelFor(id, m.group);
+    if(m.skel) m.skel.visible = on;
+  });
+}
+/* 光照入口：Swift 传 JSON 对象一次性更新全部光照参数（v1.1 兼容） */
+function setLight(p){ Object.assign(lightState, p); applyLight(); syncLightUI(); }
+function setBackground(m){
+  /* v1.4：深/浅/透明三态映射到环境预设（Swift 旧通道兼容） */
+  if(m==='transparent'){ curEnv='transparent'; $('envSel').value='transparent'; }
+  else if(m==='light'){ curEnv='studio'; $('envSel').value='studio'; }
+  else { curEnv='indoor'; $('envSel').value='indoor'; }
+  applyEnv();
+}
+function setGrid(v){ grid.visible=v; $('ckGrid').checked=v; }
+function resetCamera(){
+  const last = activeId!=null && models.get(activeId) ? models.get(activeId).group : null;
+  if(last) fitCamera(last);
+  else { controls.target.set(0,0,0); camera.position.set(3,2,5); controls.update(); }
+}
+function clearScene(){ Array.from(models.keys()).forEach(removeModel); }
+function screenshot(){
+  /* 强制渲染一帧再取像素，保证 preserveDrawingBuffer 数据有效 */
+  renderer.render(scene, camera);
+  const url = canvas.toDataURL('image/png');
+  report({type:'screenshot', data:url});
+}
+function showHud(text){ hud.textContent=text; hud.style.display='block';
+  clearTimeout(showHud._t); showHud._t = setTimeout(()=>{ hud.style.display='none'; }, 6000); }
+
+/* ============ 顶栏 / 信息栏 / 工具条 事件绑定 ============ */
+/* 动画下拉 */
+function renderClipSel(){
+  const m=activeId!=null?models.get(activeId):null;
+  const sel=$('clipSel');
+  const name = m?m.name:'';
+  $('title').innerHTML = (name?name.escapedHTML():'GLB查看器') + (m?`<span>${(m.meta&&m.meta.size)||''}</span>`:'');
+  if(!m || !m.clips.length){ sel.innerHTML='<option value="-1">（无动画）</option>'; return; }
+  sel.innerHTML = m.clips.map((c,i)=>
+    `<option value="${i}"${m.curClip===i?' selected':''}>${(i+1)}. ${c.name.escapedHTML()} · ${c.duration.toFixed(1)}s</option>`).join('');
+}
+$('clipSel').onchange = e=>{ const i=parseInt(e.target.value); if(i>=0 && activeId!=null) playClip(activeId, i); };
+/* 渲染模式按钮组 */
+document.querySelectorAll('#modeGrp .pill').forEach(b=>b.onclick=()=>setRenderMode(b.dataset.mode));
+/* 环境与 EV */
+$('envSel').onchange = e=>{ curEnv=e.target.value; applyEnv(); };
+$('evMinus').onclick = ()=>{ ev=Math.max(-3, ev-0.5); applyEnv(); };
+$('evPlus').onclick  = ()=>{ ev=Math.min(3,  ev+0.5); applyEnv(); };
+/* 底部工具条 */
+$('btnCam').onclick = resetCamera;
+$('ckRot').onchange = e=>{ controls.autoRotate = e.target.checked; };
+$('ckGrid').onchange = e=>setGrid(e.target.checked);
+$('ckSkel').onchange = e=>setSkeleton(e.target.checked);
+$('ckFlat').onchange = e=>setFlat(e.target.checked);
+$('ckLoop').onchange = e=>{ loopOn=e.target.checked;
+  const m=activeId!=null?models.get(activeId):null;
+  if(m&&m.mixer) Object.values(m.actions).forEach(a=>{
+    if(a.isRunning()){ a.setLoop(loopOn?THREE.LoopRepeat:THREE.LoopOnce, loopOn?Infinity:1); a.clampWhenFinished=!loopOn; }
+  });
+};
+$('spdSel').onchange = e=>{ timeScale=parseFloat(e.target.value); };
+$('btnShot').onclick = screenshot;
+$('btnClear').onclick = clearScene;
+/* 信息栏显隐（M 键 / ✕ 按钮） */
+let panelHidden = false;
+function togglePanel(){
+  panelHidden = !panelHidden;
+  $('infopanel').style.display = panelHidden?'none':'';
+  $('btn-hide').textContent = panelHidden?'□':'✕';
+}
+$('btn-hide').onclick = togglePanel;
+/* 场景模型浮层 */
+function renderSceneList(){
+  const ml=$('mlist'); ml.innerHTML='';
+  models.forEach((m,id)=>{
+    const row=document.createElement('div'); row.className='mrow';
+    const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=m.visible;
+    cb.onchange=()=>setVisible(id, cb.checked);
+    const lb=document.createElement('label'); lb.textContent=m.name; lb.title=m.name;
+    if(id===activeId) lb.classList.add('on');
+    lb.onclick=()=>{ activeId=id; curMatIdx=0; renderSceneList(); renderFileInfo(); renderClipSel(); renderMatPanel(); };
+    const del=document.createElement('button'); del.textContent='移除'; del.onclick=()=>removeModel(id);
+    row.append(cb,lb,del); ml.appendChild(row);
+  });
+  if(!models.size) ml.innerHTML='<span style="color:#666;">（空场景）</span>';
+}
+$('btn-info').onclick = ()=>{ const c=$('scenecard'); c.style.display = c.style.display==='block'?'none':'block'; };
+/* 光照浮层 */
+$('btnLight').onclick = ()=>{ const c=$('lightcard'); c.style.display = c.style.display==='block'?'none':'block'; };
+function syncLightUI(){
+  $('lKey').value=lightState.key; $('lvKey').textContent=lightState.key.toFixed(2);
+  $('lAmb').value=lightState.amb; $('lvAmb').textContent=lightState.amb.toFixed(2);
+  $('lFill').value=lightState.fill; $('lvFill').textContent=lightState.fill.toFixed(2);
+  $('lFollow').checked=lightState.follow;
+  $('lAz').value=lightState.az; $('lvAz').textContent=Math.round(lightState.az)+'°';
+  $('lEl').value=lightState.el; $('lvEl').textContent=Math.round(lightState.el)+'°';
+}
+[['lKey','key'],['lAmb','amb'],['lFill','fill']].forEach(([id,k])=>{
+  $(id).oninput = e=>{ lightState[k]=parseFloat(e.target.value); applyLight(); $(id.replace('l','lv')).textContent=lightState[k].toFixed(2); };
+});
+$('lFollow').onchange = e=>{ lightState.follow=e.target.checked; applyLight(); };
+$('lAz').oninput = e=>{ lightState.az=parseFloat(e.target.value); applyLight(); $('lvAz').textContent=Math.round(lightState.az)+'°'; };
+$('lEl').oninput = e=>{ lightState.el=parseFloat(e.target.value); applyLight(); $('lvEl').textContent=Math.round(lightState.el)+'°'; };
+$('lReset').onclick = ()=>{ Object.assign(lightState,{key:1.1,amb:0.6,fill:0.4,az:45,el:50,follow:true}); applyLight(); syncLightUI(); };
+/* 键盘：←/→ 切换资产（Swift 加载素材列表里的相邻 glb）；空格暂停；M 信息栏 */
+document.addEventListener('keydown', e=>{
+  const tag=(e.target.tagName||'').toLowerCase();
+  if(tag==='input'||tag==='select'||tag==='textarea') return;
+  if(e.code==='ArrowRight'){ report({type:'nav', dir:1}); e.preventDefault(); }
+  else if(e.code==='ArrowLeft'){ report({type:'nav', dir:-1}); e.preventDefault(); }
+  else if(e.code==='KeyM'){ togglePanel(); }
+  else if(e.code==='Space'){
+    const m=activeId!=null?models.get(activeId):null;
+    if(m&&m.mixer){ paused=!paused; Object.values(m.actions).forEach(a=>a.paused=paused); }
+    e.preventDefault();
+  }
+});
+
+/* ============ 左下轴 gizmo ============ */
+const gcv=$('gizmo'), gctx=gcv.getContext('2d');
+function drawGizmo(){
+  const S=128, R=34, C=S/2;
+  gctx.clearRect(0,0,S,S);
+  const rot = new THREE.Matrix4().extractRotation(camera.matrixWorldInverse);
+  const axes=[['X',1,0,0,'#ff5f57'],['Y',0,1,0,'#28c840'],['Z',0,0,1,'#3f8cff']];
+  gctx.lineWidth=3; gctx.font='bold 15px -apple-system'; gctx.textAlign='center'; gctx.textBaseline='middle';
+  for(const [nm,x,y,z,col] of axes){
+    const v=new THREE.Vector3(x,y,z).applyMatrix4(rot);
+    const ex=C+v.x*R, ey=C-v.y*R;
+    gctx.globalAlpha = v.z>0?1:0.45;
+    gctx.strokeStyle=col; gctx.beginPath(); gctx.moveTo(C,C); gctx.lineTo(ex,ey); gctx.stroke();
+    gctx.fillStyle=col; gctx.beginPath(); gctx.arc(ex,ey,7,0,7); gctx.fill();
+    gctx.fillStyle='#fff'; gctx.fillText(nm,ex,ey+0.5);
+  }
+  gctx.globalAlpha=1;
+}
+
+/* ============ 面板渲染 ============ */
+/* v1.2 自动贴图 payload 暂存（在 addModel 前到达，parse 完成时取用） */
+function setTexPayload(id, payload){ pendingTex.set(id, payload); }
+/* v1.3：特效动画 sidecar 注入（Swift 先发此消息再发 addModel） */
+function setAnimPayload(id, payload){ pendingAnim.set(id, payload); }
+/* v1.2 手动贴图：把一张 PNG dataURL 贴到当前选中模型的全部 mesh */
+function applyManualTexture(dataURL){
+  const m = activeId!=null?models.get(activeId):null;
+  if(!m){ showHud('先加载一个模型，再贴图'); return; }
+  new THREE.TextureLoader().load(dataURL, t=>{
+    t.flipY = false; t.encoding = THREE.sRGBEncoding;
+    let n = 0;
+    m.group.traverse(c=>{
+      if(!c.isMesh) return;
+      (Array.isArray(c.material)?c.material:[c.material]).forEach(mt=>{
+        if(!mt) return;
+        mt.map = t; mt.color.setHex(0xffffff);
+        mt.transparent = true; mt.alphaTest = 0.02; mt.needsUpdate = true; n++;
+      });
+    });
+    showHud(`已贴图到「${m.name}」 ${n} 个 mesh`);
+    renderMatPanel();
+  });
+}
+
+/* ============ 渲染循环 ============ */
+function loop(){
+  requestAnimationFrame(loop);
+  const dt = clock.getDelta();
+  if(!paused) models.forEach(m=>{ if(m.mixer && m.visible) m.mixer.update(dt*timeScale); });
+  /* 跟随相机：主光始终挂在相机方向上，转到哪照到哪（暗色模型不再背光发黑） */
+  if(lightState.follow){
+    key.position.copy(camera.position);
+    fill.position.copy(camera.position).multiplyScalar(-1); fill.position.y = Math.abs(fill.position.y);
+  }
+  controls.update();
+  renderer.render(scene, camera);
+  drawGizmo();
+}
+loop();
+
+/* ============ Swift 调用入口 ============ */
+window.viewer = { addModel, removeModel, setVisible, playClip, stopClip, setSpeed, setWireframe, setFlat, setSkeleton, setLight, setBackground, setGrid, resetCamera, screenshot, clearScene, setTexPayload, setAnimPayload, applyManualTexture, setRenderMode, showHud };
+report({type:'ready'});
+
+/* ============ 自动化验收通道 ============ */
+/* 用途：浏览器/自动化打开 ?glb=<相对路径>&fx=skeleton,flat,light 时自动取模型并开功能。
+   调用时机：仅 URL 带参数时触发；App 内走 file:// 无参数，完全不触发 */
+(function(){
+  const q = new URLSearchParams(location.search);
+  const glb = q.get('glb'), fx = (q.get('fx')||'').split(',').filter(Boolean);
+  if(!glb) return;
+  /* 页面在 /web/ 子目录下，glb 路径相对服务器根 → 前缀 ../ 回到根（App 内 file:// 无参数不触发） */
+  fetch('../' + glb).then(r=>r.arrayBuffer()).then(buf=>{
+    let b64=''; const bytes=new Uint8Array(buf);
+    for(let i=0;i<bytes.length;i+=0x8000) b64 += String.fromCharCode.apply(null, bytes.subarray(i,i+0x8000));
+    addModel('auto', glb.split('/').pop(), btoa(b64), {path:glb});
+    if(fx.includes('skeleton')) setTimeout(()=>{ setSkeleton(true); $('ckSkel').checked=true; document.title='fx:skeleton-on'; }, 1500);
+    if(fx.includes('flat')) setTimeout(()=>{ setFlat(true); $('ckFlat').checked=true; document.title='fx:flat-on'; }, 2500);
+    if(fx.includes('light')) setTimeout(()=>{ setLight({key:2.2, amb:0.15, fill:0.0}); document.title='fx:light-on'; }, 3500);
+    if(fx.includes('clay')) setTimeout(()=>{ setRenderMode('clay'); document.title='fx:clay-on'; }, 4500);
+    /* v1.4 材质面板验收：自动关掉「启用贴图」→ 贴图块必须仍在、勾选变否；再开 → map 恢复 */
+    if(fx.includes('maptoggle')) setTimeout(()=>{
+      const list = matListOf(activeId);
+      const idx = list.findIndex(e=>e.mat.map && e.mat.map.image);
+      if(idx<0){ document.title='fx:maptoggle no-map'; return; }
+      curMatIdx = idx; renderMatPanel(); setMapEnabled(idx,false);
+      document.title = `fx:maptoggle wrap=${$('texWrap').style.display!=='none'} checked=${$('texOn').checked}`;
+    }, 4500);
+    if(fx.includes('maptoggle2')) setTimeout(()=>{
+      const list = matListOf(activeId);
+      const idx = list.findIndex(e=>e.mat.map && e.mat.map.image);
+      if(idx<0){ document.title='fx:maptoggle2 no-map'; return; }
+      curMatIdx = idx; renderMatPanel(); setMapEnabled(idx,true);
+      document.title = `fx:maptoggle2 map=${!!list[idx].mat.map} checked=${$('texOn').checked}`;
+    }, 6500);
+  }).catch(e=>{ showHud('自动加载失败：'+e); });
+})();
+</script>
+</body>
+</html>
