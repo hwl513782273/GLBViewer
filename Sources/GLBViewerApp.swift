@@ -36,6 +36,11 @@ struct GLBViewerApp: App {
                 .frame(minWidth: 1200, minHeight: 720)
                 .preferredColorScheme(.dark)
                 .tint(Color.blue)
+                // v1.5 文件关联：Finder 双击 .glb /「打开方式」进来的文件都走这里
+                // App 未启动时会先启动再回调一次；已启动时每次双击都回调（替换当前模型）
+                .onOpenURL { url in
+                    state.openFile(url)
+                }
                 .onAppear {
                     // OPEN_ABOUT=1 启动时自动弹关于（DMG 验证用）
                     if ProcessInfo.processInfo.environment["OPEN_ABOUT"] == "1" {

@@ -42,6 +42,8 @@ final class AppState: ObservableObject {
 
     weak var bridge: ViewerBridge?
     private let thumbCache = NSCache<NSString, NSImage>()
+    // v1.5 双击打开：Finder「打开方式」发来的文件，bridge 还没挂上时先排队（防启动时序丢文件）
+    private var pendingOpens: [URL] = []
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.rootKey) ?? Self.defaultRoot
@@ -59,6 +61,39 @@ final class AppState: ObservableObject {
         rootURL = url
         UserDefaults.standard.set(url.path, forKey: Self.rootKey)
         selectedFolder = url
+    }
+
+    // v1.5：Finder 双击 /「打开方式」入口。多选打开时第一个清场加载、其余叠加
+    func openFile(_ url: URL) {
+        DispatchQueue.main.async {
+            guard url.pathExtension.lowercased() == "glb" else { return }
+            if let b = self.bridge {
+                self.loadOpened(url, replace: true)
+            } else {
+                if !self.pendingOpens.contains(where: { $0.path == url.path }) {
+                    self.pendingOpens.append(url)
+                }
+            }
+        }
+    }
+
+    // bridge 挂上后冲排队队列（首个 replace，其余叠加进场景）
+    func flushPendingOpens() {
+        DispatchQueue.main.async {
+            let q = self.pendingOpens
+            self.pendingOpens = []
+            for (i, u) in q.enumerated() { self.loadOpened(u, replace: i == 0) }
+        }
+    }
+
+    // v1.5：双击打开的实际加载动作——加载后左侧素材网格切到文件所在文件夹，方便 ←/→ 浏览同级
+    private func loadOpened(_ url: URL, replace: Bool) {
+        bridge?.loadModel(url, replace: replace)
+        let folder = url.deletingLastPathComponent()
+        if selectedFolder.path != folder.path {
+            selectedFolder = folder
+            reloadEntries()
+        }
     }
 
     // 光照滑杆变动 → 全量 JSON 下发给 JS（对象字面量，省去增量对账）
@@ -127,6 +162,8 @@ final class ViewerBridge: NSObject, WKScriptMessageHandler {
     func attach(_ wv: WKWebView, state: AppState) {
         self.webView = wv
         self.state = state
+        // v1.5：双击打开的文件若早于页面就绪，这里补冲队列
+        state.flushPendingOpens()
     }
 
     private func eval(_ js: String) {

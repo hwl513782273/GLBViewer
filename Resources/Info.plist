@@ -9,9 +9,9 @@
     <key>CFBundleName</key>
     <string>GLB查看器</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.1</string>
+    <string>1.5</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
@@ -24,5 +24,47 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <!-- v1.5 文件关联：让 Finder「打开方式」出现本 App，且成为 .glb 默认打开器 -->
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>GLB 3D 模型</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Owner</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.banqiu.glbviewer.glb</string>
+            </array>
+        </dict>
+    </array>
+    <!-- 系统（含旧 macOS）没声明 .glb 的 UTI，这里自行声明（Owner = 我们是首个声明者） -->
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.banqiu.glbviewer.glb</string>
+            <key>UTTypeDescription</key>
+            <string>GLB 3D 模型</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+                <string>public.content</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>glb</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>model/gltf-binary</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
 </dict>
 </plist>
