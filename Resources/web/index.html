@@ -210,13 +210,21 @@
 </div>
 
 <canvas id="gizmo" width="128" height="128"></canvas>
-<div id="hints">按 ← 或 → 切换资产 · 空格 暂停/播放 · M 显隐信息栏 · 左键拖动旋转 · 滚轮缩放 · 右键平移</div>
+<div id="hints">按 ← 或 → 切换资产 · 按住空格 拖拽视角 · P 暂停/播放 · M 显隐信息栏 · 左键拖动旋转 · 滚轮缩放 · 右键平移</div>
 
 <script src="three.min.js"></script>
 <script src="GLTFLoader.js"></script>
 <script src="OrbitControls.js"></script>
 <script>
 "use strict";
+/* 全局错误兜底：脚本里任何未捕获异常都写到页面底部提示行，避免"静默失效"难以排查 */
+window.onerror = function(msg, src, line, col){
+  try{
+    const t = document.getElementById('hints');
+    if(t) t.textContent = '⚠️ 脚本错误：' + msg + ' @' + line + ':' + col;
+  }catch(_){}
+  return false;
+};
 /* ============ 渲染基础 ============ */
 const canvas = document.getElementById('cv');
 const renderer = new THREE.WebGLRenderer({canvas, antialias:true, alpha:true, preserveDrawingBuffer:true});
@@ -235,7 +243,7 @@ const hemi = new THREE.HemisphereLight(0xffffff, 0x444466, 0.6); scene.add(hemi)
 const key = new THREE.DirectionalLight(0xffffff, 1.1); key.position.set(5,8,6); scene.add(key);
 const fill = new THREE.DirectionalLight(0x8899ff, 0.4); fill.position.set(-6,3,-5); scene.add(fill);
 /* 光照面板状态：key=主光 amb=环境光 fill=补光 az/el=固定模式的方位角/仰角 follow=跟随相机 */
-const lightState = { key:1.1, amb:0.6, az:45, el:50, fill:0.4, follow:true };
+const lightState = { key:1.5, amb:0.85, az:45, el:50, fill:0.45, follow:true };   // v1.6.5：默认提亮一档，深色甲壳模型在贴图模式下不再糊成一片黑
 function applyLight(){
   hemi.intensity = lightState.amb;
   key.intensity  = lightState.key;
@@ -289,17 +297,191 @@ const report = m => window.webkit && window.webkit.messageHandlers.viewer.postMe
 const $ = id => document.getElementById(id);
 const empty = $('empty'), hud = $('hud');
 
+/* v1.6.1：取景时记录模型真实尺寸。
+   注意：不能用 Box3.setFromObject 去算蒙皮模型的包围盒——three.js 会把骨骼变换叠进去，
+   得到的结果可能比实际大一个数量级（实测 Duskmon 实际对角线 9.9，算出来 128），
+   用它去限制滚轮最小距离会导致"一滚就贴脸/穿模"。这里存 fitCamera 算出的 maxDim。 */
+/* v1.6.2：可靠的包围盒（两块都算）。
+   坑：① Box3.setFromObject 对蒙皮网格会算错（实测 Y 方向塌成 0）；
+       ② 就算按几何合并，拿到的是**绑定姿态**坐标，而骨骼会把模型整体抬高/挪位，
+          拿它当焦点会让相机一直对着脚底，模型跑到画面上半部、一靠近头就出框。
+   所以：center 取**骨骼世界坐标**的包围盒（=实际看到的位置），尺寸取几何包围盒。 */
+function modelBoxes(obj){
+  const geo = new THREE.Box3(), bone = new THREE.Box3(), tmp = new THREE.Box3();
+  const v = new THREE.Vector3();
+  obj.updateWorldMatrix(true, true);
+  obj.traverse(c=>{
+    if(c.isBone) bone.expandByPoint(c.getWorldPosition(v));
+    if(c.isMesh && c.geometry){
+      if(!c.geometry.boundingBox) c.geometry.computeBoundingBox();
+      if(c.geometry.boundingBox){
+        tmp.copy(c.geometry.boundingBox).applyMatrix4(c.matrixWorld);
+        geo.union(tmp);
+      }
+    }
+  });
+  return { geo, bone };
+}
+let modelMaxDim = 10;
+let modelDiag = 12;        // 对角线长度，滚轮最近距离用它算
+
+/* ============ v1.7 贴面碰撞层：能贴近 / 推不进 / 不被近裁面切 ============
+   为什么需要它：v1.6.4 用「全身可见距离 fitDistance()」当最近距离，
+   等于把「贴近看」从功能上删掉了；而单纯放开距离，相机会钻进模型内部（穿模），
+   近裁面固定值还会把贴面处切掉（看起来像破洞/消失）。
+   做法：沿相机视线对模型做射线求最近交点，相机刹车在「交点距离 − 安全边距」；
+   近/远裁面随当前距离动态收紧，保证深度精度。 */
+const pickables = [];        // 参与碰撞的对象（这里是「静态三角代理」，见 buildCollisionProxy）
+let pickTris = 0;            // 代理三角形数
+
+/** 模型挂载后调用：把整只模型的三角形烘成一份世界坐标静态几何，作为碰撞代理
+ *  为什么不用 Mesh/SkinnedMesh 直接射线：
+ *  SkinnedMesh 的 raycast 依赖 boundingSphere 与骨骼矩阵，实测 bind pose 下命中数为 0
+ *  （诊断输出 single=0 / hit=inf），等于碰撞层全程失效。烘成静态三角后射线稳定命中，
+ *  代价是动画驱动后的肢体位置与代理有偏差（代理由 bind pose 生成）。 */
+function collectPickables(root){
+  pickables.length = 0; pickTris = 0;
+  /* 清掉上一个模型留下的代理，避免叠加成一团看不到的墙 */
+  scene.children.filter(o => o.name === '__collProxy__').forEach(o => {
+    scene.remove(o);
+    if(o.geometry) o.geometry.dispose();
+    if(o.material) o.material.dispose();
+  });
+  const verts = [];
+  const v = new THREE.Vector3();
+  root.updateMatrixWorld(true);
+  root.traverse(o => {
+    if(!o.isMesh || !o.geometry) return;
+    const g = o.geometry, pos = g.attributes.position;
+    if(!pos) return;
+    const idx = g.index;
+    const n = idx ? idx.count : pos.count;
+    for(let i = 0; i < n; i++){
+      const vi = idx ? idx.getX(i) : i;
+      v.fromBufferAttribute(pos, vi).applyMatrix4(o.matrixWorld);
+      verts.push(v.x, v.y, v.z);
+    }
+  });
+  if(!verts.length) return;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.computeBoundingSphere();
+  const proxy = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+  proxy.name = '__collProxy__';
+  proxy.visible = false;              // 不渲染，只参与射线求交
+  proxy.matrixAutoUpdate = false;
+  proxy.updateMatrix();
+  scene.add(proxy);
+  pickables.push(proxy);
+  pickTris = verts.length / 9;
+}
+
+const _hitRay = new THREE.Raycaster();
+const _hitDir = new THREE.Vector3();
+
+/** 从相机沿视线到模型表面的最近距离；视线没打中返回 Infinity */
+function surfaceAhead(){
+  if(!pickables.length) return Infinity;
+  camera.getWorldDirection(_hitDir);
+  _hitRay.set(camera.position, _hitDir);
+  _hitRay.near = 0;
+  _hitRay.far = Math.max(modelDiag * 12, 1);
+  const hits = _hitRay.intersectObjects(pickables, false);
+  for(const h of hits){ if(h.distance > 1e-5) return h.distance; }
+  return Infinity;
+}
+
+/** 安全边距：模型尺寸 0.5%、当前 near 三倍、0.5mm 三者取大 —— 近裁面永远在表面之外 */
+function safeMargin(){
+  return Math.max(modelMaxDim * 0.005, camera.near * 3, 0.0005);
+}
+
+/** 允许的最近距离（沿视线量到表面再减安全边距）；视线没命中时给一个很小的下限 */
+function nearestAllowed(){
+  const hit = surfaceAhead();
+  if(!isFinite(hit)) return Math.max(modelDiag * 0.02, safeMargin());
+  return Math.max(hit - safeMargin(), safeMargin());
+}
+
+/** 轨道模式的动态下限：相机当前位置到目标的距离，减去到表面的距离，再加安全边距
+ *  —— 也就是「离表面还差 margin」时对应的目标距离。会随观察角度变化，所以每帧重算。 */
+function orbitFloor(){
+  const d = camera.position.distanceTo(controls.target);
+  const hit = surfaceAhead();
+  if(!isFinite(hit)) return Math.max(modelDiag * 0.02, safeMargin());
+  return Math.max(d - hit + safeMargin(), safeMargin());
+}
+
+/** 相机是否已经在模型内部：沿固定方向做一次射线，闭合曲面内奇数次相交 = 在里面 */
+const _parityDir = new THREE.Vector3(1, 0, 0);
+function isInsideModel(){
+  if(!pickables.length) return false;
+  _hitRay.set(camera.position, _parityDir);
+  _hitRay.near = 0;
+  _hitRay.far = modelDiag * 20;
+  const hits = _hitRay.intersectObjects(pickables, false);
+  const uniq = [];
+  for(const h of hits){
+    if(!uniq.some(d => Math.abs(d - h.distance) < 1e-3)) uniq.push(h.distance);
+  }
+  return (uniq.length % 2) === 1;
+}
+
+/** 近/远裁面随距离动态收紧：贴近时 near 更小，远离时 far 够用，深度精度不崩 */
+function refreshClip(){
+  const d = camera.position.distanceTo(controls.target);
+  const nearMax = Math.max(modelMaxDim / 500, 1e-4);
+  camera.near = Math.min(Math.max(d * 0.01, 0.0004), nearMax);
+  camera.far  = Math.max(modelDiag * 8, d * 10);
+  camera.updateProjectionMatrix();
+}
+
+let _collTick = 0;
+/** 每帧兜底：任何操作（拖拽/滚轮/飞行）后若相机越过表面安全线，沿视线推回 */
+function enforceSurfaceBlock(){
+  if(!pickables.length) return;
+  if((_collTick++ % 3) !== 0) return;      // 每 3 帧算一次，避免高模卡顿
+  /* 兜底 1：万一已经进到模型内部，沿视线「小步」退出来 ——
+     不要一步退回包围球（那样会突然弹到很远，实测 0.9 的跳变），
+     每步 0.2% 模型尺寸，退到曲面外后由下面的表面距离判断补 margin。 */
+  if(isInsideModel()){
+    const back = new THREE.Vector3();
+    camera.getWorldDirection(back);
+    const stepBack = Math.max(modelDiag * 0.002, 1e-4);
+    let i = 0;
+    while(i++ < 600 && isInsideModel()){
+      camera.position.addScaledVector(back, -stepBack);
+    }
+  }
+  /* 兜底 2：轨道模式下也给一个小下限，真正的刹车由下面的「表面距离」判断完成
+     （不用中心距离公式：退出飞行视角后 controls.target 会被挪到相机正前方，公式会算错） */
+  if(!flyMode) controls.minDistance = Math.max(modelDiag * 0.02, safeMargin() * 2);
+  const hit = surfaceAhead();
+  const margin = safeMargin();
+  if(isFinite(hit) && hit < margin){
+    /* 视线对着模型且已经越过安全线：沿视线退回 margin 之外 */
+    camera.getWorldDirection(_hitDir);
+    camera.position.addScaledVector(_hitDir, -(margin - hit));
+  }
+  refreshClip();
+}
+
 function fitCamera(obj){
   /* 包围盒取中：模型居中并按尺寸自适应相机距离 */
-  const box = new THREE.Box3().setFromObject(obj);
+  const { geo, bone } = modelBoxes(obj);
+  const box = bone.isEmpty() ? geo : bone;
   if(box.isEmpty()) return;
-  const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+  const size = geo.isEmpty() ? box.getSize(new THREE.Vector3()) : geo.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
   const maxDim = Math.max(size.x,size.y,size.z) || 1;
+  modelMaxDim = maxDim;
+  modelDiag = Math.max(size.length(), maxDim);
   const dist = maxDim * 2.2;
   controls.target.copy(center);
   camera.position.set(center.x + dist*0.7, center.y + dist*0.5, center.z + dist*0.7);
-  camera.near = maxDim/100; camera.far = maxDim*100;
-  camera.updateProjectionMatrix();
+  /* v1.7：minDistance 不再锁死「全身可见」，交给每帧刷新的 orbitFloor()（跟着表面走） */
+  controls.minDistance = Math.max(modelDiag * 0.02, 0.01);
+  refreshClip();                            /* 近远裁面按当前距离动态计算 */
   controls.update();
   grid.scale.setScalar(Math.max(maxDim/10, 0.01));
 }
@@ -671,6 +853,7 @@ function addModel(id, name, b64, meta){
     const mixer = gltf.animations.length ? new THREE.AnimationMixer(g) : null;
     const actions = gltf.animations.map(c => mixer ? mixer.clipAction(c) : null);
     scene.add(g);
+    collectPickables(g);                   // v1.7：把本体网格登记为碰撞对象
     /* 锚点数组与动画列表对齐：内嵌动画在前没有锚点（null），注入的从尾部偏移对齐 */
     const anchorOff = gltf.animations.length - anchorClips.length;
     models.set(id, {group:g, mixer, actions, visible:true, name, meta:meta||{},
@@ -857,19 +1040,178 @@ $('lFollow').onchange = e=>{ lightState.follow=e.target.checked; applyLight(); }
 $('lAz').oninput = e=>{ lightState.az=parseFloat(e.target.value); applyLight(); $('lvAz').textContent=Math.round(lightState.az)+'°'; };
 $('lEl').oninput = e=>{ lightState.el=parseFloat(e.target.value); applyLight(); $('lvEl').textContent=Math.round(lightState.el)+'°'; };
 $('lReset').onclick = ()=>{ Object.assign(lightState,{key:1.1,amb:0.6,fill:0.4,az:45,el:50,follow:true}); applyLight(); syncLightUI(); };
-/* 键盘：←/→ 切换资产（Swift 加载素材列表里的相邻 glb）；空格暂停；M 信息栏 */
+/* ============ v1.6 自由飞行视角（空格进入 / 再按空格退出） ============ */
+/* 用途：脱离「相机永远围绕模型中心旋转」的轨道约束，让视角能任意平移升降、
+   钻进模型内部看细节。轨道模式交给 OrbitControls，飞行模式自己按朝向算位移。
+   调用时机：空格键切换；进入后每帧由 loop() 调 updateFly() 推进位置。 */
+let flyMode = false;
+let flySpeed = 6;                 // 单位/秒，进入时按当前模型尺寸自适应
+const flyKeys = new Set();        // 当前按住的键（e.code）
+let flyDrag = false, flyLastX = 0, flyLastY = 0, flyDragBtn = -1;
+let flyRefDist = 5;              // 相机到焦点的参考距离，用于把像素位移换算成世界单位
+const HINTS_ORBIT = '按 ← 或 → 切换资产 · 空格 进入飞行视角 · P 暂停/播放 · M 显隐信息栏 · 左键拖动旋转 · 滚轮缩放 · 右键平移';
+const HINTS_FLY   = '按住空格中：左键拖动平移 · 右键拖动旋转 · 滚轮推进 · 松开空格回到旋转';
+
+function activeModelSize(){
+  /* 直接用 fitCamera 记录的尺寸，不再重算 Box3（蒙皮模型的 Box3 不可靠） */
+  return modelMaxDim || 5;
+}
+
+function setFlyMode(on){
+  /* 切换两种相机模式：轨道（OrbitControls）/ 飞行（自算位移） */
+  flyMode = on;
+  controls.enabled = !on;         // 飞行时必须停掉轨道控制，否则两者互相覆盖相机位置
+  flyKeys.clear();
+  const h = document.getElementById('hints');
+  if(h) h.textContent = on ? HINTS_FLY : HINTS_ORBIT;
+  if(on){
+    /* 进入前先彻底对准一次：OrbitControls 开了 damping 时单次 update 只转一小步，
+       相机其实一直没真正看向模型中心（模型因此偏在画面右上，越靠越容易出框）。
+       临时关掉 damping 再 update 一次即可立即对齐。 */
+    controls.enableDamping = false;
+    controls.update();
+    controls.enableDamping = true;
+    flySpeed = activeModelSize() * 0.6;
+    flyRefDist = Math.max(camera.position.distanceTo(controls.target), 0.5);
+    showHud('拖拽视角（按住空格中）· 左键拖动平移 · 右键拖动旋转 · 滚轮推进');
+  } else {
+    /* 退出：把轨道中心挪到相机正前方，这样继续拖动不会突然跳回原点 */
+    const dir = new THREE.Vector3(); camera.getWorldDirection(dir);
+    controls.target.copy(camera.position).addScaledVector(dir, flyRefDist);
+    controls.update();
+    showHud('已回到轨道视角');
+  }
+}
+
+function updateFly(dt){
+  /* 每帧推进飞行位移：按相机当前朝向取前/右向量，按住 Shift 四倍速 */
+  if(!flyMode) return;
+  const speed = flySpeed * ((flyKeys.has('ShiftLeft') || flyKeys.has('ShiftRight')) ? 4 : 1);
+  const step = speed * dt;
+  const fwd = new THREE.Vector3(); camera.getWorldDirection(fwd);
+  const right = new THREE.Vector3().crossVectors(fwd, camera.up).normalize();
+  if(flyKeys.has('KeyW')) camera.position.addScaledVector(fwd, step);
+  if(flyKeys.has('KeyS')) camera.position.addScaledVector(fwd, -step);
+  if(flyKeys.has('KeyD')) camera.position.addScaledVector(right, step);
+  if(flyKeys.has('KeyA')) camera.position.addScaledVector(right, -step);
+  if(flyKeys.has('KeyE')) camera.position.y += step;
+  if(flyKeys.has('KeyQ')) camera.position.y -= step;
+}
+
+/* 飞行模式下的鼠标拖拽：左键=在空间里平移视角（抓手），右键=绕当前朝向自由旋转，滚轮=沿视线推进。
+   用途：不再被「围绕模型中心」锁死，能拖到任意机位看模型的任何部位/内部。
+   调用时机：仅 flyMode 为真时生效；轨道模式下这些事件全部让给 OrbitControls。 */
+function flyBasis(){
+  /* 取相机的前/右/上三个单位向量，作为平移和推进的方向基 */
+  const fwd = new THREE.Vector3(); camera.getWorldDirection(fwd);
+  const right = new THREE.Vector3().crossVectors(fwd, camera.up).normalize();
+  const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
+  return { fwd, right, up };
+}
+/* 全身可见距离：模型对角线刚好装进垂直视野的距离（多留 15% 余量） */
+function fitDistance(){
+  const vFov = camera.fov * Math.PI / 180;
+  return Math.max((modelDiag * 0.5) / Math.tan(vFov / 2) * 1.15, 0.05);
+}
+
+function flyPan(dx, dy){
+  /* v1.6.4：拖拽改成「绕模型球面滑动」——只改观察角度，不动距离，始终 lookAt 模型中心。
+     之前是真平移：一拖就把相机拖进模型内部，只剩半截腿（用户截图就是这样）。
+     平移在数学上必然让视线离开模型，所以想「怎么拖都看到完整模型」只能是绕球面转。 */
+  const ctr = controls.target;
+  const off = new THREE.Vector3().subVectors(camera.position, ctr);
+  const sph = new THREE.Spherical().setFromVector3(off);
+  sph.theta -= dx * 0.006;                    // 水平拖 → 绕垂直轴转
+  sph.phi   -= dy * 0.006;                    // 垂直拖 → 改仰角
+  sph.phi = Math.max(0.35, Math.min(Math.PI - 0.35, sph.phi));   // 别顶到正上方/正下方（那样模型会像躺平）
+  sph.radius = Math.max(sph.radius, safeMargin() * 4);  // v1.7：只保留很小的下限，贴面刹车交给 enforceSurfaceBlock
+  off.setFromSpherical(sph);
+  camera.position.copy(ctr).add(off);
+  camera.lookAt(ctr);
+}
+function flyOrbit(dx, dy){
+  /* 右键也走同一套球面滑动：自由旋转同样会让视角背对模型，这里统一约束住 */
+  flyPan(dx, dy);
+}
+function flyDolly(step){
+  /* 滚轮推进（v1.6.2 定稿）。
+     要点：
+     ① 沿**当前视线**前后走，不改相机朝向 —— 之前是朝焦点收缩位置却不更新朝向，
+        结果模型被推到画面角落、上半身出框。
+     ② 靠近时用「到焦点的直线距离」做刹车，保证滚到头时整只模型仍在画面内。
+     ③ 只动 camera.position，不动 controls.target（两者同加偏移会让距离恒定，滚轮来回弹）。 */
+  const fwd = new THREE.Vector3(); camera.getWorldDirection(fwd);
+  if(step > 0){
+    /* v1.7 修正：刹车距离必须按「到表面的距离」算，
+       原来用「到目标的距离 − 全身可见距离」，room 恒为正根本刹不住（实测会一路穿进模型中心） */
+    const hit = surfaceAhead();
+    if(isFinite(hit)){
+      const allowed = hit - safeMargin();
+      if(allowed <= 1e-4) return;                 // 已经贴到安全线，不再前进
+      step = Math.min(step, allowed);
+    }
+  }
+  camera.position.addScaledVector(fwd, step);
+  /* 推进后重新对准焦点：否则模型在画面里是偏的（取景角度的 Y 偏移导致投影偏上），
+     越靠近越往外跑、上半身被裁掉。滚轮的作用就是"聚焦到模型"，这里锁回中心是合理的。 */
+  camera.lookAt(controls.target);
+}
+
+canvas.addEventListener('pointerdown', e=>{
+  if(!flyMode) return;
+  flyDrag = true; flyDragBtn = e.button; flyLastX = e.clientX; flyLastY = e.clientY;
+  try{ canvas.setPointerCapture && canvas.setPointerCapture(e.pointerId); }catch(_){}
+});
+canvas.addEventListener('pointermove', e=>{
+  if(!flyMode || !flyDrag) return;
+  const dx = e.clientX - flyLastX, dy = e.clientY - flyLastY;
+  flyLastX = e.clientX; flyLastY = e.clientY;
+  if(e.buttons & 2 || e.ctrlKey) flyOrbit(dx, dy);   // 右键（或按住 Ctrl 左键）= 旋转
+  else flyPan(dx, dy);                               // 左键 = 平移
+});
+document.addEventListener('pointerup', ()=>{ flyDrag = false; flyDragBtn = -1; });
+canvas.addEventListener('contextmenu', e=>{ if(flyMode) e.preventDefault(); });
+canvas.addEventListener('wheel', e=>{
+  if(!flyMode) return;
+  e.preventDefault();
+  /* v1.6.1：方向修正——滚轮向前（deltaY<0）＝靠近，向后＝远离，与常见 3D 软件一致 */
+  const forward = e.deltaY < 0 ? 1 : -1;
+  flyDolly(forward * flySpeed * 0.18);   // 步长也降下来，一滚一格不会窜太远
+}, { passive:false });
+
+/* 键盘：←/→ 切换资产（Swift 加载素材列表里的相邻 glb）；空格 飞行视角；P 暂停；M 信息栏 */
 document.addEventListener('keydown', e=>{
   const tag=(e.target.tagName||'').toLowerCase();
   if(tag==='input'||tag==='select'||tag==='textarea') return;
+  /* 飞行模式下 WASD/QE/Shift 只累积按键状态，不触发其他快捷键 */
+  if(flyMode && ['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','ShiftLeft','ShiftRight'].includes(e.code)){
+    flyKeys.add(e.code); e.preventDefault(); return;
+  }
   if(e.code==='ArrowRight'){ report({type:'nav', dir:1}); e.preventDefault(); }
   else if(e.code==='ArrowLeft'){ report({type:'nav', dir:-1}); e.preventDefault(); }
   else if(e.code==='KeyM'){ togglePanel(); }
   else if(e.code==='Space'){
-    const m=activeId!=null?models.get(activeId):null;
-    if(m&&m.mixer){ paused=!paused; Object.values(m.actions).forEach(a=>a.paused=paused); }
+    /* v1.6.3：改成「按住」语义——按下即进入拖拽视角，松开立刻回到原来的轨道旋转。
+       按住不放会连续触发 keydown（e.repeat=true），只认第一次。 */
+    if(!e.repeat && !flyMode) setFlyMode(true);
     e.preventDefault();
   }
+  else if(e.code==='KeyP'){
+    /* v1.6 起暂停挪到 P 键，空格让给飞行视角 */
+    if(!e.repeat){
+      const m=activeId!=null?models.get(activeId):null;
+      if(m&&m.mixer){ paused=!paused; Object.values(m.actions).forEach(a=>a.paused=paused); }
+    }
+  }
+  else if(e.code==='Escape' && flyMode){ setFlyMode(false); }
 });
+document.addEventListener('keyup', e=>{
+  flyKeys.delete(e.code);
+  /* 松开空格 → 立刻交还 OrbitControls，恢复原来的「拖动旋转」手感 */
+  if(e.code==='Space' && flyMode) setFlyMode(false);
+});
+/* 兜底：按住空格时切走 App 会收不到 keyup，窗口失焦必须自己退出，否则会卡在拖拽模式 */
+window.addEventListener('blur', ()=>{ if(flyMode) setFlyMode(false); flyKeys.clear(); });
 
 /* ============ 左下轴 gizmo ============ */
 const gcv=$('gizmo'), gctx=gcv.getContext('2d');
@@ -966,7 +1308,10 @@ function loop(){
     key.position.copy(camera.position);
     fill.position.copy(camera.position).multiplyScalar(-1); fill.position.y = Math.abs(fill.position.y);
   }
-  controls.update();
+  /* v1.6：飞行模式自己算位移，此时不能再让 OrbitControls 改相机位置 */
+  if(flyMode) updateFly(dt); else controls.update();
+  enforceSurfaceBlock();     // v1.7：任何操作后都不许穿进模型表面
+  refreshClip();             // v1.7：裁面跟着距离走
   updateAnchors();          // v1.4.1 锚点小球每帧跟随驱动节点
   renderer.render(scene, camera);
   drawGizmo();
@@ -974,7 +1319,17 @@ function loop(){
 loop();
 
 /* ============ Swift 调用入口 ============ */
-window.viewer = { addModel, removeModel, setVisible, playClip, stopClip, setSpeed, setWireframe, setFlat, setSkeleton, setLight, setBackground, setGrid, resetCamera, screenshot, clearScene, setTexPayload, setAnimPayload, applyManualTexture, setRenderMode, setAnchor, showHud };
+/* v1.6 对外新增：setInfoPanel（右侧信息栏显隐，由顶部三个分栏开关驱动）、setFly（拖拽视角开关，自动化验收用） */
+window.viewer = { addModel, removeModel, setVisible, playClip, stopClip, setSpeed, setWireframe, setFlat, setSkeleton, setLight, setBackground, setGrid, resetCamera, screenshot, clearScene, setTexPayload, setAnimPayload, applyManualTexture, setRenderMode, setAnchor, showHud,
+  setInfoPanel(v){
+    /* 用途：Swift 侧「信息栏」开关调用，把右侧材质/信息面板收起或展开。
+       调用时机：BrandHeader 上的分栏按钮、或 App 启动时按上次状态恢复。 */
+    panelHidden = !v;
+    const p = $('infopanel'); if(p) p.style.display = v ? '' : 'none';
+    const b = $('btn-hide'); if(b) b.textContent = v ? '✕' : '□';
+  },
+  setFly(v){ setFlyMode(!!v); }   /* 拖拽视角开关（空格键的等价入口） */
+};
 report({type:'ready'});
 
 /* ============ 自动化验收通道 ============ */
@@ -1012,6 +1367,80 @@ report({type:'ready'});
     if(fx.includes('flat')) setTimeout(()=>{ setFlat(true); $('ckFlat').checked=true; document.title='fx:flat-on'; }, 2500);
     if(fx.includes('light')) setTimeout(()=>{ setLight({key:2.2, amb:0.15, fill:0.0}); document.title='fx:light-on'; }, 3500);
     if(fx.includes('clay')) setTimeout(()=>{ setRenderMode('clay'); document.title='fx:clay-on'; }, 4500);
+    /* v1.6.1 拖拽视角验收：进模式 → 平移一次 → 疯狂滚轮推进 200 次，验证最小距离保护是否拦得住 */
+    /* v1.6.3 按住语义验收：模拟 keydown(空格) → 拖拽 → keyup(空格)，检查进出是否正确 */
+    if(fx.includes('hold')) setTimeout(()=>{
+      const before = camera.position.clone();
+      document.dispatchEvent(new KeyboardEvent('keydown', {code:'Space', bubbles:true}));
+      const entered = flyMode;
+      for(let i=0;i<12;i++) flyPan(90, 50);
+      const moved = camera.position.distanceTo(before);
+      document.dispatchEvent(new KeyboardEvent('keyup', {code:'Space', bubbles:true}));
+      const exited = !flyMode;
+      const tips = document.getElementById('hints');
+      if(tips) tips.textContent = '按住测试：按下进入=' + entered + ' · 平移=' + moved.toFixed(2) + ' · 松开退出=' + exited + ' · 当前=' + (flyMode?'拖拽':'轨道');
+    }, 5200);
+    if(fx.includes('fly')) setTimeout(()=>{
+      setFlyMode(true);
+      const p0 = camera.position.clone();
+      flyPan(0, 0);   // 本次只验证推进，不叠加平移（平移已在上一轮验收过 =5.12）
+      const panned0 = camera.position.distanceTo(p0);
+      const step = flySpeed * 0.18;
+      const trace = [];
+      for(let i=0;i<200;i++){
+        flyDolly(step);
+        if(i < 3 || i === 199) trace.push(i + ':' + camera.position.distanceTo(controls.target).toFixed(2));
+      }
+      const panned = panned0;
+      setTimeout(()=>{
+        const tips = document.getElementById('hints');
+        if(tips) tips.textContent = '验收：平移=' + panned.toFixed(2) + ' · step=' + step.toFixed(3) + ' · 最小距离=' + (Math.max((modelDiag*0.5)/Math.tan(camera.fov*Math.PI/360)*1.15,0.05)).toFixed(2) + ' · 轨迹 ' + trace.join(' → ') + ' · 模式=' + (flyMode?'拖拽':'轨道');
+        document.title = 'fx:fly ok';
+      }, 300);
+    }, 5000);
+    /* v1.7 贴面碰撞验收：疯狂推进 600 步，检查三件事是否同时成立
+       ① 能贴近（end 远小于 start）② 不穿模（hit ≥ margin）③ 不被近裁面切（near < hit） */
+    if(fx.includes('probe')) setTimeout(()=>{
+      setFlyMode(true);
+      const startD = camera.position.distanceTo(controls.target);
+      /* 起点对照：此时相机远在模型外，surfaceAhead 必须命中；再单独测第一个网格 */
+      const hitStart = surfaceAhead();
+      const singleHit = pickables.length ? _hitRay.intersectObject(pickables[0], false).length : -1;
+      const firstKind = pickables.length ? (pickables[0].isSkinnedMesh ? 'skinned' : 'static') : 'none';
+      const step = Math.max(modelDiag * 0.004, 1e-3);
+      let steps = 0;
+      for(let i=0;i<600;i++){
+        const before = camera.position.clone();
+        flyDolly(step);
+        if(camera.position.distanceTo(before) < 1e-5) break;
+        steps++;
+      }
+      const endD = camera.position.distanceTo(controls.target);
+      const hit = surfaceAhead();
+      refreshClip();
+      const near = camera.near, margin = safeMargin();
+      const penetrated = isFinite(hit) && hit < margin * 0.95;   // 相机越过表面安全线 = 穿模
+      const clipped = isFinite(hit) && near >= hit;              // near 超过表面 = 会被切出洞
+      /* 轨道兜底验收：把相机硬塞到越过表面 5mm 的位置，跑一次兜底，量它是否被推回到 margin 之外 */
+      setFlyMode(true);
+      const keep = camera.position.clone();
+      const viewDir = new THREE.Vector3(); camera.getWorldDirection(viewDir);
+      const hitNow = surfaceAhead();
+      let pushedGap = -1;
+      if(isFinite(hitNow)){
+        camera.position.addScaledVector(viewDir, hitNow + 0.005);   // 故意穿进表面 5mm
+        for(let k = 0; k < 4; k++) enforceSurfaceBlock();
+        pushedGap = surfaceAhead();
+      }
+      camera.position.copy(keep);
+      const floorD = pushedGap;
+      /* 诊断：碰撞对象是否登记、整场景递归求交是否命中 */
+      const whole = _hitRay.intersectObjects(scene.children, true).length;
+      const meshesInScene = (()=>{ let n=0; scene.traverse(o=>{ if(o.isMesh) n++; }); return n; })();
+      const info = `probe pushBack=${isFinite(floorD)?floorD.toFixed(4):'inf'} hitStart=${isFinite(hitStart)?hitStart.toFixed(3):'inf'} single=${singleHit} kind=${firstKind} start=${startD.toFixed(3)} end=${endD.toFixed(4)} hit=${isFinite(hit)?hit.toFixed(4):'inf'} near=${near.toFixed(5)} margin=${margin.toFixed(4)} steps=${steps} penetrated=${penetrated} clipped=${clipped} pick=${pickables.length} tris=${Math.round(pickTris)} sceneMeshes=${meshesInScene} sceneHits=${whole} diag=${modelDiag.toFixed(2)}`;
+      const tips = document.getElementById('hints'); if(tips) tips.textContent = info;
+      document.title = info;
+    }, 5000);
     /* v1.4 材质面板验收：自动关掉「启用贴图」→ 贴图块必须仍在、勾选变否；再开 → map 恢复 */
     if(fx.includes('maptoggle')) setTimeout(()=>{
       const list = matListOf(activeId);
