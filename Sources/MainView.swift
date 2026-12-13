@@ -24,7 +24,7 @@ struct MainView: View {
             HSplitView {
                 /* 第 1 栏 目录 / 第 2 栏 素材：条件渲染，收起后宽度直接让给视口 */
                 if showFolders {
-                    FolderSidebar().frame(minWidth: 180, maxWidth: 280)
+                    ResourceTree().frame(minWidth: 180, maxWidth: 320)
                 }
                 if showFiles {
                     FileGrid().frame(minWidth: 220, maxWidth: 380)
@@ -64,42 +64,195 @@ struct MainView: View {
     }
 }
 
-// MARK: - 左栏：目录列表
-struct FolderSidebar: View {
+// MARK: - 左栏：资源树（v1.9 Blender 式整库浏览）
+// 用途：整棵模型库逐层展开浏览，替代原「仅一层目录列表」。
+//       懒枚举：只枚举已展开的目录（根目录可能是整个家目录，不能一次性扫全库）。
+//       搜索：后台线程递归找全部 GLB（上限 300 条防卡），点结果直接加载。
+struct ResourceTree: View {
     @EnvironmentObject var state: AppState
-    @State private var filter = ""
+    // 展开状态持久化（@AppStorage）：本环境 SwiftUI 会重建视图导致 @State 丢失，
+    // 且顺带让用户的展开状态跨会话保留。存 JSON 字符串数组（路径）。
+    @AppStorage("treeExpanded") private var expandedList: String = "[]"
 
-    var filtered: [URL] {
-        let all = state.allFolders
-        return filter.isEmpty ? all : all.filter { $0.lastPathComponent.localizedCaseInsensitiveContains(filter) }
+    private var expanded: Set<String> {
+        Set((try? JSONDecoder().decode([String].self, from: Data(expandedList.utf8))) ?? [])
+    }
+    @State private var filter = ""
+    @State private var filterResults: [URL] = []        // 搜索结果
+    @State private var searching = false
+    @State private var searchTask: DispatchWorkItem?
+
+    // 可见行（扁平化：只展开到已展开的层级）
+    struct Row: Identifiable {
+        let id: String        // url.path
+        let url: URL
+        let name: String
+        let depth: Int
+        let isFolder: Bool
+        let isExpanded: Bool
     }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("目录（\(filtered.count)）").font(.subheadline).foregroundStyle(.secondary)
+                Text("资源树").font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
             }.padding(8)
-            TextField("搜索文件夹", text: $filter).textFieldStyle(.roundedBorder).padding(.horizontal, 8)
-            List {
-                // 根目录固定在首行
-                Button { state.selectedFolder = state.rootURL } label: {
-                    Label("rig 根目录", systemImage: "house").lineLimit(1)
+            TextField("搜索 GLB（全库）", text: $filter)
+                .textFieldStyle(.roundedBorder)
+                .padding(.horizontal, 8)
+                .onChange(of: filter) { v in scheduleFilter(v) }
+            if filter.isEmpty {
+                treeList
+            } else {
+                resultList
+            }
+        }
+    }
+
+    // MARK: 树视图
+
+    private var treeList: some View {
+        List {
+            ForEach(visibleRows) { row in
+                rowView(row)
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func rowView(_ row: Row) -> some View {
+        Button {
+            if row.isFolder {
+                toggle(row.url)
+                state.selectedFolder = row.url
+                state.reloadEntries()
+            } else {
+                state.openGlbSmart(row.url)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if row.isFolder {
+                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10)
+                    Image(systemName: "folder.fill").font(.system(size: 13)).foregroundStyle(.blue)
+                } else {
+                    Image(systemName: "cube.transparent.fill")
+                        .font(.system(size: 12)).foregroundStyle(.mint)
+                        .frame(width: 10)
                 }
-                .buttonStyle(.plain)
-                ForEach(filtered, id: \.path) { url in
+                Text(row.name).lineLimit(1)
+                    .foregroundStyle(row.isFolder ? Color.primary : Color.mint)
+            }
+            .padding(.leading, CGFloat(row.depth) * 12)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // 展开状态切换（写回持久化 JSON）
+    private func toggle(_ url: URL) {
+        var s = expanded
+        if s.contains(url.path) { s.remove(url.path) } else { s.insert(url.path) }
+        expandedList = (try? String(data: JSONEncoder().encode(Array(s)), encoding: .utf8)) ?? "[]"
+    }
+
+    // 懒枚举：从根向下走，只进已展开的目录
+    private var visibleRows: [Row] {
+        var rows: [Row] = []
+        func walk(_ dir: URL, depth: Int) {
+            let fm = FileManager.default
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]) else { return }
+            let folders = items.filter {
+                (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            let files = items.filter { !folders.contains($0) }
+                .filter { $0.pathExtension.lowercased() == "glb" }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            for f in folders {
+                let isOpen = expanded.contains(f.path)
+                rows.append(Row(id: f.path, url: f, name: f.lastPathComponent,
+                                depth: depth, isFolder: true, isExpanded: isOpen))
+                if isOpen { walk(f, depth: depth + 1) }
+            }
+            for f in files {
+                rows.append(Row(id: f.path, url: f, name: f.lastPathComponent,
+                                depth: depth, isFolder: false, isExpanded: false))
+            }
+        }
+        walk(state.rootURL, depth: 0)
+        return rows
+    }
+
+    // MARK: 搜索视图
+
+    private var resultList: some View {
+        VStack(spacing: 0) {
+            if searching && filterResults.isEmpty {
+                VStack { Spacer(); Text("搜索中…").font(.footnote).foregroundStyle(.secondary); Spacer() }
+            } else if filterResults.isEmpty {
+                VStack { Spacer(); Text("无匹配 GLB").font(.footnote).foregroundStyle(.secondary); Spacer() }
+            } else {
+                List(filterResults, id: \.path) { url in
                     Button {
-                        state.selectedFolder = url
+                        state.openGlbSmart(url)
                     } label: {
-                        Label(url.lastPathComponent, systemImage: "folder")
-                            .lineLimit(1)
-                            .foregroundStyle(state.selectedFolder == url ? Color.blue : Color.primary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(url.deletingPathExtension().lastPathComponent)
+                                .font(.system(size: 12)).lineLimit(1)
+                                .foregroundStyle(.mint)
+                            Text(relPath(url)).font(.system(size: 9))
+                                .foregroundStyle(.secondary).lineLimit(1)
+                        }
                     }
                     .buttonStyle(.plain)
                 }
+                .listStyle(.sidebar)
+                Text("\(filterResults.count) 个结果").font(.caption2).foregroundStyle(.secondary)
+                    .padding(4)
             }
-            .listStyle(.sidebar)
         }
+    }
+
+    // 相对根目录的路径（供搜索结果展示上下文）
+    private func relPath(_ url: URL) -> String {
+        url.path.replacingOccurrences(of: state.rootURL.path + "/", with: "")
+    }
+
+    // 后台全库搜索（防 UI 卡顿）：只搜 glb，上限 300 条
+    private func scheduleFilter(_ q: String) {
+        searchTask?.cancel()
+        guard !q.isEmpty else {
+            filterResults = []
+            searching = false
+            return
+        }
+        searching = true
+        let root = state.rootURL
+        var task: DispatchWorkItem!
+        task = DispatchWorkItem {
+            var results: [URL] = []
+            let fm = FileManager.default
+            let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil,
+                                           options: [.skipsHiddenFiles])
+            while let item = enumerator?.nextObject() as? URL {
+                if task.isCancelled || results.count >= 300 { break }
+                if item.pathExtension.lowercased() == "glb",
+                   item.lastPathComponent.localizedCaseInsensitiveContains(q) {
+                    results.append(item)
+                }
+            }
+            guard !task.isCancelled else { return }
+            DispatchQueue.main.async {
+                self.filterResults = results
+                self.searching = false
+            }
+        }
+        searchTask = task
+        DispatchQueue.global(qos: .userInitiated).async(execute: task)
     }
 }
 

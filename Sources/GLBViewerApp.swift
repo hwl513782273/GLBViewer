@@ -113,6 +113,9 @@ struct BrandHeader: View {
     @AppStorage("showFolders") private var showFolders = true
     @AppStorage("showFiles") private var showFiles = true
     @AppStorage("showInfo") private var showInfo = true
+    // v1.9 路径输入框（状态在 AppState，验收通道共用）
+    @State private var pathInput = ""
+    @State private var pathInvalid = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -161,6 +164,14 @@ struct BrandHeader: View {
             .buttonStyle(.borderless)
             .help(state.dstsMode ? "返回原版查看器" : "dsts 渲染模式（游戏原版画质）")
             .padding(.trailing, 8)
+            // v1.9：路径输入框——粘贴任意路径回车：文件夹跳转浏览 / glb 直接加载
+            TextField("输入路径，回车跳转 / 加载", text: $state.pathInput, onCommit: { state.jumpToPath(state.pathInput) })
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 300)
+                .overlay(RoundedRectangle(cornerRadius: 4)
+                    .stroke(state.pathInvalid ? Color.red : Color.clear, lineWidth: 1.5))
+                .onChange(of: state.pathInput) { _ in state.pathInvalid = false }
+                .padding(.trailing, 8)
             // 选择根目录
             Button(action: onPickFolder) {
                 Image(systemName: "folder.badge.plus")

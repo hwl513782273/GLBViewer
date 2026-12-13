@@ -60,7 +60,41 @@ final class AppState: ObservableObject {
         return b
     }
 
-    /// 取（或首次创建）全局唯一 WKWebView。创建时注册 JS 桥、dsts:// 协议并加载原版页面。
+    // v1.9 路径跳转：输入框状态放 AppState（BrandHeader 绑定；验收通道也要用）
+    @Published var pathInput = ""
+    @Published var pathInvalid = false
+
+    /// v1.9 路径跳转——~ 展开；文件夹→设为浏览目录（在根外则连根一起换）；glb→直接加载
+    func jumpToPath(_ raw: String) {
+        var p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        p = (p as NSString).expandingTildeInPath
+        // 容错：拖拽进来的常带引号
+        p = p.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        guard !p.isEmpty else { return }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        let url = URL(fileURLWithPath: p).standardizedFileURL
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            pathInvalid = true
+            return
+        }
+        if isDir.boolValue {
+            if url.path.hasPrefix(rootURL.path) {
+                selectedFolder = url          // 树内：只跳转，不动已保存的根
+                reloadEntries()
+            } else {
+                setRoot(url)                  // 树外：连根一起换
+            }
+            pathInput = ""
+        } else if url.pathExtension.lowercased() == "glb" {
+            openGlbSmart(url)                 // glb：直接加载（dsts-opt 树自动切渲染）
+            pathInput = ""
+        } else {
+            pathInvalid = true
+        }
+    }
+
+    /// v1.9 取（或首次创建）全局唯一 WKWebView。创建时注册 JS 桥、dsts:// 协议并加载原版页面。
     func ensureWebView() -> WKWebView {
         if let w = webViewStore { return w }
         let cfg = WKWebViewConfiguration()
@@ -88,6 +122,11 @@ final class AppState: ObservableObject {
             guard let self else { return }
             if let u = ProcessInfo.processInfo.environment["GLB_DSTS_URL"] {
                 self.bridge?.loadDstsPage(u)
+            } else if let slug = ProcessInfo.processInfo.environment["GLB_DSTS_SLUG"] {
+                self.openDsts(slug: slug)   // 走内嵌 HTTP 服务器（LS 启动验收用）
+            } else if let p = UserDefaults.standard.string(forKey: "debugGotoPath") {
+                UserDefaults.standard.removeObject(forKey: "debugGotoPath")
+                self.jumpToPath(p)          // v1.9 路径跳转验收
             } else if let u = UserDefaults.standard.string(forKey: "debugLoadURL") {
                 UserDefaults.standard.removeObject(forKey: "debugLoadURL")
                 self.bridge?.loadDstsPage(u)
