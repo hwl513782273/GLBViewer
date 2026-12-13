@@ -214,6 +214,8 @@
 
 <script src="three.min.js"></script>
 <script src="GLTFLoader.js"></script>
+<!-- meshopt 几何压缩解码器（dsts-extractor 导出的 glb 要求 EXT_meshopt_compression，缺它 parse 直接报错） -->
+<script src="meshopt_decoder.js"></script>
 <script src="OrbitControls.js"></script>
 <script>
 "use strict";
@@ -291,6 +293,8 @@ let activeId = null;           // 当前选中模型（右侧信息栏针对它�
 const clock = new THREE.Clock();
 let timeScale = 1.0, paused = false, loopOn = true;
 const loader = new THREE.GLTFLoader();
+/* 挂 meshopt 解码器：支持 EXT_meshopt_compression 的 glb（KHR_mesh_quantization r147 原生支持，无需额外处理） */
+if (window.MeshoptDecoder) { loader.setMeshoptDecoder(MeshoptDecoder); }
 const pendingTex = new Map();  // 模型id → 贴图payload（Swift 先发 setTexPayload 再发 addModel，parse 完成后取出应用）
 const pendingAnim = new Map(); // 模型id → 特效动画payload（v1.3，Unity AnimationClip 解出的位移轨迹）
 const report = m => window.webkit && window.webkit.messageHandlers.viewer.postMessage(m);
@@ -311,8 +315,11 @@ function modelBoxes(obj){
   const v = new THREE.Vector3();
   obj.updateWorldMatrix(true, true);
   obj.traverse(c=>{
-    if(c.isBone) bone.expandByPoint(c.getWorldPosition(v));
-    if(c.isMesh && c.geometry){
+    /* 特效网格（eff_bts_*）不参与取景：它们比角色大好几倍，
+       算进去会把相机拉得很远，角色缩成一个点（踩过一次）。 */
+    const isFx = /eff_bts_/i.test(c.name || '');
+    if(c.isBone && !isFx) bone.expandByPoint(c.getWorldPosition(v));
+    if(c.isMesh && c.geometry && !isFx){
       if(!c.geometry.boundingBox) c.geometry.computeBoundingBox();
       if(c.geometry.boundingBox){
         tmp.copy(c.geometry.boundingBox).applyMatrix4(c.matrixWorld);
@@ -476,7 +483,10 @@ function fitCamera(obj){
   const maxDim = Math.max(size.x,size.y,size.z) || 1;
   modelMaxDim = maxDim;
   modelDiag = Math.max(size.length(), maxDim);
-  const dist = maxDim * 2.2;
+  /* 含技能特效的模型：特效体积比角色大很多，镜头要拉远，否则相机直接钻进火焰里 */
+  const hasFx = obj.children.some(c => /eff_bts_/i.test(c.name || '')) ||
+                (() => { let f=false; obj.traverse(c=>{ if(/eff_bts_/i.test(c.name||'')) f=true; }); return f; })();
+  const dist = maxDim * (hasFx ? 4.2 : 2.2);
   controls.target.copy(center);
   camera.position.set(center.x + dist*0.7, center.y + dist*0.5, center.z + dist*0.7);
   /* v1.7：minDistance 不再锁死「全身可见」，交给每帧刷新的 orbitFloor()（跟着表面走） */
@@ -718,6 +728,107 @@ $('matNext').onclick = ()=>{ const n=matListOf(activeId).length; if(n){ curMatId
 $('texOn').onchange = e=>setMapEnabled(curMatIdx, e.target.checked);
 $('btnResetTex').onclick = resetTextures;
 
+/* ============ v1.7.2 DSTS 特效：着色器参数轨道 ============ */
+/* dsts-extractor 导出的特效 glb：UV 滚动 / 颜色淡出不在节点轨道里，而是 animations[i].extras.dsts_uniforms
+   的材质参数曲线。GLTFLoader 不读 animation extras，只能从 parser.json 取。
+   游戏里这类材质是不受光的叠加：贴图 ×（DiffuseColor + EmissiveColor × EmissiveIntensity），
+   所以带曲线的模型，材质整体换成无光照材质（加色 / 普通透明 / 乘法三种，见 dstsSwap），
+   曲线由 dstsApply 每帧按当前片段时间写进去。
+   ponytail: 按参数名猜的近似映射，不是游戏原始着色器；偏移的 V 取反是因为提取器导出 UV 时翻转了 V */
+const DSTS_PARAM = {25:'DiffuseColor', 68:'OffsetSet1', 71:'OffsetSet2', 301:'EmissiveColor', 302:'EmissiveIntensity'};
+function dstsClipsOf(gltf){
+  return gltf.parser.json.animations.map(a => (a.extras && a.extras.dsts_uniforms && a.extras.dsts_uniforms.channels) || []);
+}
+function dstsSample(times, values, t){
+  if(t <= times[0]) return values[0];
+  for(let i=1;i<times.length;i++){
+    if(t <= times[i]) return values[i-1] + (values[i]-values[i-1]) * (t-times[i-1]) / (times[i]-times[i-1] || 1);
+  }
+  return values[values.length-1];
+}
+console.assert(dstsSample([0,1],[0,2],0.5)===1 && dstsSample([0,1],[0,2],9)===2 && dstsSample([0,1],[0,2],-1)===0, 'dstsSample 自检失败');
+function dstsPaint(m){
+  const a = m.userData.dsts, k = a.EmissiveIntensity[0];
+  m.color.setRGB(a.DiffuseColor[0]+a.EmissiveColor[0]*k, a.DiffuseColor[1]+a.EmissiveColor[1]*k, a.DiffuseColor[2]+a.EmissiveColor[2]*k);
+  m.opacity = a.DiffuseColor[3];
+  if(m.map) m.map.offset.set(a.OffsetSet1[0], -a.OffsetSet1[1]);
+}
+/* 纯白贴图判定：缩到 4×4 逐像素比；读不出像素就当不是 */
+function dstsIsSolidWhite(map){
+  try{
+    const im = map && map.image;
+    if(!im || !im.width) return false;
+    const cv = document.createElement('canvas'); cv.width = cv.height = 4;
+    const g = cv.getContext('2d');
+    g.drawImage(im, 0, 0, 4, 4);
+    const d = g.getImageData(0, 0, 4, 4).data;
+    for(let i=0;i<d.length;i+=4) if(d[i] < 250 || d[i+1] < 250 || d[i+2] < 250) return false;
+    return true;
+  }catch(e){ return false; }
+}
+/* 把一个网格上的材质换成 DSTS 特效材质；同一个 glTF 材质索引只建一份，按索引存进 dstsMats 供曲线寻址 */
+function dstsSwap(gltf, c, dstsMats, animated){
+  const single = !Array.isArray(c.material), list = single ? [c.material] : c.material;
+  list.forEach((mt, k)=>{
+    /* 加载器可能克隆材质，按对象对不上 glTF 索引，用它自己的反查表 */
+    const j = gltf.parser.associations.get(mt);
+    if(!mt || !j || j.materials === undefined) return;
+    if(!dstsMats[j.materials]){
+      const raw = gltf.parser.json.materials[j.materials], info = (raw.extras || {}).dsts || {};
+      const a = {DiffuseColor:[1,1,1,1], EmissiveColor:[0,0,0], EmissiveIntensity:[1], OffsetSet1:[0,0], OffsetSet2:[0,0]};
+      for(const [id, v] of Object.entries(info.uniforms || {})){
+        const n = DSTS_PARAM[id];
+        if(n && a[n]) a[n] = a[n].map((x, i) => v[i] === undefined ? x : v[i]);
+      }
+      const fx = new THREE.MeshBasicMaterial({
+        map: mt.map ? mt.map.clone() : null,      /* 克隆：多个材质共用一张贴图时，滚动偏移互不影响 */
+        transparent: true, depthWrite: false, side: THREE.DoubleSide
+      });
+      if(fx.map){
+        /* 特效贴图的 UV 常超出 0..1（滚动、平铺），要重复采样；导出的材质是不透明的，加载器可能把 alpha 通道丢了，补回来 */
+        fx.map.wrapS = fx.map.wrapT = THREE.RepeatWrapping;
+        fx.map.format = THREE.RGBAFormat;
+        fx.map.needsUpdate = true;
+      }
+      const rgb = a.DiffuseColor.slice(0, 3), mx = Math.max(...rgb), mn = Math.min(...rgb);
+      /* 混合方式按参数猜（不是游戏原始着色器）：带自发光 / 颜色超过 1 / 纯黑 → 加色；
+         灰色 × 纯白贴图 × 不透明 × 没有曲线 → 游戏里压暗背景的乘法穹顶，画成实心球会把里面全挡住；其余普通透明混合 */
+      let mode = 'alpha';
+      if(a.EmissiveColor.some(x=>x) || mx > 1 || mx < 0.001) mode = 'add';
+      else if(mn > 0.02 && mx - mn < 0.005 && a.DiffuseColor[3] >= 0.999 && !animated.has(j.materials)
+              && Object.keys(info.texture_slots || {}).length === 1 && !raw.normalTexture && dstsIsSolidWhite(fx.map)) mode = 'mul';
+      fx.userData.dsts = a;
+      a.mode = mode;
+      fx.blending = mode === 'add' ? THREE.AdditiveBlending : mode === 'mul' ? THREE.MultiplyBlending : THREE.NormalBlending;
+      if(mode === 'mul') c.renderOrder = -1;      /* 先压暗，里面的加色特效再叠上去 */
+      fx.name = mt.name;
+      dstsPaint(fx);
+      dstsMats[j.materials] = fx;
+    }
+    if(single) c.material = dstsMats[j.materials]; else c.material[k] = dstsMats[j.materials];
+  });
+}
+/* 每帧把当前片段的曲线写到材质上。调用时机：loop 里 mixer.update 之后 */
+function dstsApply(m){
+  const ch = m.dsts && m.dsts[m.curClip], a = m.actions[m.curClip];
+  // ponytail: 切到没有曲线的片段时沿用上一段的值；要还原得另存一份静态初值
+  if(!ch || !ch.length || !a) return;
+  for(const c of ch){
+    const v = dstsSample(c.times, c.values, a.time);
+    for(const j of c.material_indices){
+      const fx = m.dstsMats[j], slot = fx && fx.userData.dsts[c.uniform_name];
+      if(slot) slot[c.component] = v;
+    }
+  }
+  m.dstsMats.forEach(fx=>{
+    if(!fx) return;
+    dstsPaint(fx);
+    /* 无光模式下网格用的是克隆材质，颜色要同步过去（贴图对象共用，偏移不用管）；乘法穹顶的克隆是普通混合，画出来就是实心球，直接藏掉 */
+    const twin = m.basicCache.get(fx);
+    if(twin){ twin.color.copy(fx.color); twin.opacity = fx.userData.dsts.mode === 'mul' ? 0 : fx.opacity; }
+  });
+}
+
 /* ============ 模型加载 ============ */
 function addModel(id, name, b64, meta){
   /* base64 → ArrayBuffer → GLTFLoader.parse（绕开 file:// fetch 限制）；meta={path,size,date} */
@@ -725,6 +836,22 @@ function addModel(id, name, b64, meta){
   loader.parse(bin, '', gltf=>{
     if(models.has(id)) removeModel(id);                 // 同名重载
     const g = gltf.scene;
+    /* DSTS 特效的着色器参数曲线（每条动画一组）。只处理特效模型（材质 extras.dsts.model_id 以 ef 开头）；
+       角色模型即使带这种曲线也先不动，免得整体被换成无光照材质 */
+    const dstsFx = gltf.parser.json.materials.some(mt => /^ef/i.test(((mt.extras || {}).dsts || {}).model_id || ''));
+    const dsts = dstsFx ? dstsClipsOf(gltf) : [], dstsMats = [];
+    /* 曲线可能比节点轨道长：片段时长取两者较长的，否则末尾几帧永远播不到 */
+    dsts.forEach((ch, i) => {
+      if(!ch.length) return;
+      const end = Math.max(...ch.map(c => c.times[c.times.length-1]));
+      if(end > gltf.animations[i].duration) gltf.animations[i].duration = end;
+    });
+    /* 有的导出只写材质名不写索引（material_indices 为空）：按 glTF 材料名补出索引，曲线才找得到材质 */
+    dsts.forEach(ch => ch.forEach(c => {
+      if(c.material_indices && c.material_indices.length) return;
+      c.material_indices = gltf.parser.json.materials.map((mt, k) => mt.name === c.material_name ? k : -1).filter(k => k >= 0);
+    }));
+    const dstsAnimated = new Set(dsts.flatMap(ch => ch.flatMap(c => c.material_indices || [])));
     /* ★先记材质名再兜底替换：v1.1 的 fallback 是无名材质，直接替换会丢掉匹配贴图用的材质名 */
     g.traverse(c=>{
       if(c.isMesh){
@@ -749,6 +876,8 @@ function addModel(id, name, b64, meta){
         else if(Array.isArray(c.material)) c.material.forEach((m,i)=>{ c.material[i] = isBlank(m) ? fallback : m; });
         else if(isBlank(c.material)) c.material = fallback;
         else c.material.side = THREE.DoubleSide;
+        /* DSTS 特效（带着色器参数曲线）：材质换成无光照加色，曲线由 dstsApply 每帧驱动 */
+        if(dsts.some(c => c.length)) dstsSwap(gltf, c, dstsMats, dstsAnimated);
         /* 记录兜底后的原始材质（渲染模式切换/材质编辑以此为基准） */
         c.userData.origMats = Array.isArray(c.material)?c.material.slice():[c.material];
         /* 已开棱角模式时，新载入模型同样应用平直着色 */
@@ -795,6 +924,8 @@ function addModel(id, name, b64, meta){
        track 名用节点 uuid（节点名常含 @ ( ) 空格，PropertyBinding 名字解析会炸） */
     const ap = pendingAnim.get(id); pendingAnim.delete(id);
     let animInfo = '';
+    const dstsN = dsts.reduce((s, c) => s + c.length, 0);
+    if(dstsN) animInfo = `（含着色器轨道 ${dstsN} 条）`;
     const anchorClips = [];   // v1.4.1：每个注入片段驱动的基础节点名（锚点可视化用；无 payload 时保持空数组）
     if(ap && ap.clips && ap.clips.length){
       /* 重名节点唯一化：three.js track 按名字绑定只认一个，同名特效挂点(如 4 个 v_001)
@@ -848,7 +979,7 @@ function addModel(id, name, b64, meta){
           }
         }catch(e){ console.warn('特效动画构造失败', e); }
       }
-      if(gltf.animations.length) animInfo = `（含特效 ${ap.clips.length} 条）`;
+      if(gltf.animations.length) animInfo += `（含特效 ${ap.clips.length} 条）`;
     }
     const mixer = gltf.animations.length ? new THREE.AnimationMixer(g) : null;
     const actions = gltf.animations.map(c => mixer ? mixer.clipAction(c) : null);
@@ -859,8 +990,17 @@ function addModel(id, name, b64, meta){
     models.set(id, {group:g, mixer, actions, visible:true, name, meta:meta||{},
                     clips:gltf.animations.map(c=>({name:c.name||'动画', duration:c.duration||0})),
                     anchorClips: gltf.animations.map((c,i)=> i>=anchorOff ? anchorClips[i-anchorOff] : null),
-                    basicCache:new Map()});
+                    basicCache:new Map(), dsts, dstsMats});
     if(showSkeleton) addSkelFor(id, g);   // 骨骼开关开着时，新模型也叠加骨骼
+    /* 含技能特效的模型：加载即把特效材质改成加色混合（glTF 里没这个字段，只能运行时补） */
+    if(gltf.animations.some(c => /^eff/i.test(c.name || ''))){
+      const fxr = applyEffectShading(g);
+      /* 关键：加载时先把两套特效全部隐藏，否则没被驱动的那套会保持"展开"姿态，
+         变成一个大白球把角色整个罩住（这个现象踩了两次）。播放技能时再由 fxVisibility 放出对应那套。 */
+      fxVisibility(g, '');
+      const t = document.getElementById('hints');
+      if(t) t.textContent = '特效就绪：材质 ' + fxr.mats + ' 个 · 隐藏壳 ' + fxr.hidden + ' 个（选技能动作即出光效）';
+    }
     fitCamera(g);
     activeId = id; curMatIdx = 0;
     empty.style.display = 'none';
@@ -893,14 +1033,47 @@ function removeModel(id){
   rebuildAnchors();   // v1.4.1 当前模型被移除/切换后按新 activeId 重建锚点
 }
 function setVisible(id, v){ const m=models.get(id); if(m){ m.visible=v; m.group.visible=v; if(m.skel) m.skel.visible = v && showSkeleton; renderSceneList(); } }
+
+/* v1.6.6：两套特效在同一个文件里，播放某条技能时必须只显示它自己那套。
+   否则另一套没被动画驱动，会静止在"展开"状态，变成一个大白罩把角色挡住。
+   tag 为空表示播的是普通动作 → 所有特效网格都隐藏。 */
+function fxVisibility(root, tag){
+  const want = (tag || '').toLowerCase();
+  root.traverse(o=>{
+    if(!o.isMesh) return;
+    const n = o.name || '';
+    if(!/eff_bts_/i.test(n)) return;
+    if(o.userData.fxShell) return;                  // 壳永远不显示
+    o.visible = want ? n.toLowerCase().includes(want) : false;
+  });
+}
+
 function playClip(id, idx){
   const m=models.get(id); if(!m||!m.actions[idx]) return;
-  /* 只停其他动作；目标自身 stop() 后同帧内 play() 不生效（three.js 竞态），必须避开 */
   const a=m.actions[idx];
-  Object.values(m.actions).forEach(x=>{ if(x!==a) x.stop(); });
+  /* v1.6.6：技能动作自动带出同名特效。
+     特效在 glb 里是独立骨架 + 独立 clip（eff_bts_chrduskmon_bs01），靠「同后缀」配对：
+     播 chrduskmon_bs01 时，顺带把 eff_bts_chrduskmon_bs01 一起播，两条时长一致就同步。
+     这样在查看器里选 bs01 就能看到角色挥剑 + 光效爆发，和渲染出来的 GIF 一个效果。 */
+  const mainName = (m.clips && m.clips[idx] && m.clips[idx].name) || '';
+  const tag = mainName ? mainName.split('_').pop() : '';
+  let fxIdx = -1;
+  if(tag && m.clips){
+    fxIdx = m.clips.findIndex(c => /^eff/i.test(c.name || '') && (c.name || '').endsWith(tag));
+  }
+  const fxAct = (fxIdx >= 0 && m.actions[fxIdx]) ? m.actions[fxIdx] : null;
+  /* 只停其他动作；目标自身 stop() 后同帧内 play() 不生效（three.js 竞态），必须避开 */
+  Object.values(m.actions).forEach(x=>{ if(x!==a && x!==fxAct) x.stop(); });
   a.setLoop(loopOn?THREE.LoopRepeat:THREE.LoopOnce, loopOn?Infinity:1);
   a.clampWhenFinished = !loopOn;
   a.reset().play(); a.paused=false;
+  fxVisibility(m.group, fxAct ? tag : '');
+  if(fxAct){
+    fxAct.setLoop(THREE.LoopOnce, 1);      // 特效播一次就停，不循环
+    fxAct.clampWhenFinished = true;
+    fxAct.reset().play(); fxAct.paused = false;
+    fxAct.weight = 1;
+  }
   m.curClip = idx; paused=false;
   renderClipSel(); renderSceneList();
   if(anchorOn && id===activeId) rebuildAnchors();   // v1.4.1 换片段重建锚点集合
@@ -1302,7 +1475,7 @@ function updateAnchors(){
 function loop(){
   requestAnimationFrame(loop);
   const dt = clock.getDelta();
-  if(!paused) models.forEach(m=>{ if(m.mixer && m.visible) m.mixer.update(dt*timeScale); });
+  if(!paused) models.forEach(m=>{ if(m.mixer && m.visible){ m.mixer.update(dt*timeScale); dstsApply(m); } });
   /* 跟随相机：主光始终挂在相机方向上，转到哪照到哪（暗色模型不再背光发黑） */
   if(lightState.follow){
     key.position.copy(camera.position);
@@ -1320,7 +1493,18 @@ loop();
 
 /* ============ Swift 调用入口 ============ */
 /* v1.6 对外新增：setInfoPanel（右侧信息栏显隐，由顶部三个分栏开关驱动）、setFly（拖拽视角开关，自动化验收用） */
-window.viewer = { addModel, removeModel, setVisible, playClip, stopClip, setSpeed, setWireframe, setFlat, setSkeleton, setLight, setBackground, setGrid, resetCamera, screenshot, clearScene, setTexPayload, setAnimPayload, applyManualTexture, setRenderMode, setAnchor, showHud,
+/* v1.6.6：按名字播放（Swift 侧和 URL 验收都用它），内部转索引后走 playClip，
+   因此「技能动作自动带特效」的逻辑对这条入口同样生效。 */
+function playClipByName(name){
+  if(activeId == null) return -1;
+  const m = models.get(activeId);
+  if(!m || !m.clips) return -1;
+  const idx = m.clips.findIndex(c => (c.name||'').includes(name));
+  if(idx < 0) return -1;
+  playClip(activeId, idx);
+  return idx;
+}
+window.viewer = { playClipByName, addModel, removeModel, setVisible, playClip, stopClip, setSpeed, setWireframe, setFlat, setSkeleton, setLight, setBackground, setGrid, resetCamera, screenshot, clearScene, setTexPayload, setAnimPayload, applyManualTexture, setRenderMode, setAnchor, showHud,
   setInfoPanel(v){
     /* 用途：Swift 侧「信息栏」开关调用，把右侧材质/信息面板收起或展开。
        调用时机：BrandHeader 上的分栏按钮、或 App 启动时按上次状态恢复。 */
@@ -1331,6 +1515,42 @@ window.viewer = { addModel, removeModel, setVisible, playClip, stopClip, setSpee
   setFly(v){ setFlyMode(!!v); }   /* 拖拽视角开关（空格键的等价入口） */
 };
 report({type:'ready'});
+
+
+/* v1.6.6：特效材质后处理。
+   glTF 文件格式里没有"加色混合"这个字段，但 three.js 运行时支持 AdditiveBlending，
+   所以加载完之后把特效材质的混合模式改掉就能还原发光效果。
+   用法：遍历模型材质，按名字识别特效（ef_* / e_0* / EFF_* / colladafx*），
+        改成加色混合 + 关闭深度写入。 */
+function applyEffectShading(root){
+  const FXNAME = /^(ef_|e_\d|EFF_)/i;
+  const SHELL  = /^(ef_bg|colladafx|e_0?1_(base|th))/i;   // 背景球/遮罩壳：只会挡住角色，直接藏
+  let n = 0, hidden = 0;
+  root.traverse(o=>{
+    if(!o.isMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    const names = mats.filter(Boolean).map(m=>m.name || '');
+    if(names.some(x=>SHELL.test(x))){ o.visible = false; o.userData.fxShell = true; hidden++; return; }
+    for(const m of mats){
+      if(!m || !m.name || !FXNAME.test(m.name)) continue;
+      /* 特效材质：只靠贴图颜色做加色叠加。
+         千万不要再叠 emissive —— 那会把整片染成纯白（踩过，画面直接爆掉）。 */
+      m.transparent = true;
+      m.blending = THREE.AdditiveBlending;
+      m.depthWrite = false;      // 只关写入：特效之间不互相遮挡
+      m.depthTest = true;        // 保留测试：否则特效会盖在角色脸上
+      m.side = THREE.DoubleSide;
+      m.opacity = 1;
+      if(m.color) m.color.setScalar(0.28);          // 几十层加色叠加，必须压暗，否则整屏过曝
+      if(m.emissive) m.emissive.setScalar(0);       // 清掉自发光
+      m.emissiveIntensity = 0;
+      m.needsUpdate = true;
+      n++;
+    }
+  });
+  return { mats: n, hidden };
+}
+window.applyEffectShading = applyEffectShading;
 
 /* ============ 自动化验收通道 ============ */
 /* 用途：浏览器/自动化打开 ?glb=<相对路径>&fx=skeleton,flat,light 时自动取模型并开功能。
@@ -1348,6 +1568,22 @@ report({type:'ready'});
       {node:'y_mod_c166_v_002', prop:'translation', comp:1, times:[0,0.333], values:[1,1]},
       {node:'y_mod_c166_v_002', prop:'translation', comp:2, times:[0,0.333], values:[4.141,4.141]}
     ]}]});
+  }
+  /* 验收通道：?clip=bs01 直接播指定动画，用来验证「技能动作自动带特效」 */
+  const clipWant = q.get('clip');
+  if(clipWant){
+    setTimeout(()=>{
+      const m = models.get('auto');
+      if(!m || !m.clips){ document.title='clip:no-model'; return; }
+      const idx = m.clips.findIndex(c => (c.name||'').includes(clipWant));
+      if(idx >= 0){
+        playClip('auto', idx);
+        /* 验收用：播 1.5 秒后冻住，方便截图抓到特效中段（正常交互不会触发这一段） */
+        setTimeout(()=>{ if(m.mixer) m.mixer.timeScale = 0; }, 1500);
+        document.title = 'clip:' + m.clips[idx].name;
+      }
+      else { document.title = 'clip:notfound'; }
+    }, 3000);
   }
   if(!glb) return;
   /* 页面在 /web/ 子目录下，glb 路径相对服务器根 → 前缀 ../ 回到根（App 内 file:// 无参数不触发） */
@@ -1369,6 +1605,13 @@ report({type:'ready'});
     if(fx.includes('clay')) setTimeout(()=>{ setRenderMode('clay'); document.title='fx:clay-on'; }, 4500);
     /* v1.6.1 拖拽视角验收：进模式 → 平移一次 → 疯狂滚轮推进 200 次，验证最小距离保护是否拦得住 */
     /* v1.6.3 按住语义验收：模拟 keydown(空格) → 拖拽 → keyup(空格)，检查进出是否正确 */
+    if(fx.includes('additive')) setTimeout(()=>{
+      const m0 = activeId != null ? models.get(activeId) : null;
+      const r0 = m0 ? applyEffectShading(m0.group) : null;
+      const tips = document.getElementById('hints');
+      if(tips && r0) tips.textContent = '加色后处理：特效材质 ' + r0.mats + ' 个 · 隐藏壳 ' + r0.hidden + ' 个';
+      document.title = 'fx:additive';
+    }, 2600);
     if(fx.includes('hold')) setTimeout(()=>{
       const before = camera.position.clone();
       document.dispatchEvent(new KeyboardEvent('keydown', {code:'Space', bubbles:true}));

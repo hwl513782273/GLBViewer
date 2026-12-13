@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>366 中世纪公爵兽 · 技能特效重放</title>
+    <style>
+      body{margin:0;background:#060a10;color:#cfd8e3;font:14px/1.6 system-ui;display:flex;flex-direction:column;height:100vh}
+      h1{font-size:16px;margin:12px 18px 4px}
+      .sub{color:#8a97a8;margin:0 18px 8px;font-size:12px}
+      #stage{flex:1;min-height:0;position:relative}
+      #bar{padding:10px 18px;border-top:1px solid #223}
+      button{background:#1d2836;color:#cfd8e3;border:1px solid #3a4a5c;border-radius:6px;padding:6px 14px;cursor:pointer;font-size:13px;margin-right:6px}
+      button.on{background:#2f4a6b;border-color:#5a8ac0}
+      #tl{margin-left:14px;font-size:12px}
+      #dbg{font-size:12px;color:#67d8a0;font-family:monospace}
+      #info{font-size:12px;color:#8a97a8;margin-top:8px;white-space:pre-wrap}
+    </style>
+    <script>
+      window.onerror = function(m, s2, l) {
+        var d = document.getElementById('errbox') || function(){ var e = document.createElement('pre'); e.id='errbox'; e.style.cssText='position:fixed;top:0;left:0;background:#400;color:#faa;z-index:99999;font:11px monospace;padding:6px;max-width:100%;white-space:pre-wrap'; document.body.appendChild(e); return e; }();
+        d.textContent += 'ERR ' + m + ' @' + (s2||'').split('/').pop() + ':' + l + '\n'; return false;
+      };
+      window.addEventListener('unhandledrejection', function(e) {
+        var d = document.getElementById('errbox') || function(){ var e = document.createElement('pre'); e.id='errbox'; e.style.cssText='position:fixed;top:0;left:0;background:#400;color:#faa;z-index:99999;font:11px monospace;padding:6px;max-width:100%'; document.body.appendChild(e); return e; }();
+        d.textContent += 'REJ ' + ((e.reason && e.reason.message) || e.reason) + '\n'; return false;
+      });
+    </script>
+    <script type="module" crossorigin src="./assets/effect-BdnUYGm_.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/meshopt_decoder.module-BonuIj9f.js">
+  </head>
+  <body>
+    <h1>366 中世纪公爵兽（chr603）· 技能特效重放</h1>
+    <div class="sub">模型+技能动作+粒子特效（通用库三候选）· 配方全部来自游戏数据 · EmissiveColor(1,1,0.5)×10</div>
+    <div id="stage"></div>
+    <div id="bar">
+      <span style="color:#8a97a8">技能动作：</span><button class="sk" data-anim="0">技能 01</button><button class="sk" data-anim="1">技能 02</button><button class="sk" data-anim="2">待机</button>
+      <span style="color:#8a97a8;margin-left:14px">粒子候选：</span><button class="fx on" data-fx="0">候选1 com_290 光柱</button><button class="fx" data-fx="1">候选2 com_260 光斑</button><button class="fx" data-fx="2">候选3 com_100 烟光</button>
+      <button id="play">⏸ 暂停</button> <button id="replay">↺ 重放</button>
+      <span id="tl"></span> <span id="dbg"></span>
+      <div id="info">中世纪公爵兽无专属 .sprk，粒子用通用库三候选对照游戏画面挑选；模型/动画/染色均为游戏原数据</div>
+    </div>
+  </body>
+</html>

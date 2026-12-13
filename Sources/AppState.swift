@@ -39,11 +39,68 @@ final class AppState: ObservableObject {
     @Published var lightFollow = true        // 跟随相机
     @Published var flatOn = false            // 棱角（平直着色）
     @Published var skeletonOn = false        // 显示骨骼
+    // v1.8 dsts 渲染模式：webview 正在展示内嵌 dsts-viewer 整站（顶栏按钮切换）
+    @Published var dstsMode = false
 
-    weak var bridge: ViewerBridge?
+    // v1.8：桥与 webview 由 AppState 独占持有。
+    // 教训：SwiftUI 会在 onOpenURL 等状态变化时重建 NSViewRepresentable（makeNSView 重跑），
+    // 若桥/webview 跟着重建，导航会打到被丢弃的旧实例上被静默吞掉。
+    private var _bridge: ViewerBridge?
+    var bridge: ViewerBridge? {
+        get { _ = ensureBridge(); return _bridge }
+        set { _bridge = newValue }          // 兼容旧赋值路径（现已不再外部赋值）
+    }
+    private var webViewStore: WKWebView?
+
+    private func ensureBridge() -> ViewerBridge {
+        if let b = _bridge { return b }
+        let b = ViewerBridge()
+        b.state = self
+        _bridge = b
+        return b
+    }
+
+    /// 取（或首次创建）全局唯一 WKWebView。创建时注册 JS 桥、dsts:// 协议并加载原版页面。
+    func ensureWebView() -> WKWebView {
+        if let w = webViewStore { return w }
+        let cfg = WKWebViewConfiguration()
+        // 注册 JS 消息通道（页面经 messageHandlers.viewer 上报 ready/loaded/screenshot/nav）
+        cfg.userContentController.add(ensureBridge(), name: "viewer")
+        // v1.8：dsts 页面 JS 错误捕获——onerror/console.error/unhandledrejection 全转回原生
+        let errHook = WKUserScript(source: """
+        window.addEventListener('error',function(e){try{window.webkit.messageHandlers.viewer.postMessage({type:'jserr',info:(e.message||'error')+' @'+(e.filename||'')+':'+(e.lineno||0)})}catch(_){}},true);
+        window.addEventListener('unhandledrejection',function(e){try{window.webkit.messageHandlers.viewer.postMessage({type:'jserr',info:'rejection: '+(e.reason&&(e.reason.stack||e.reason.message)||e.reason)})}catch(_){}},true);
+        (function(){var f=console.error;console.error=function(){try{window.webkit.messageHandlers.viewer.postMessage({type:'jserr',info:'console.error: '+Array.prototype.map.call(arguments,String).join(' ')})}catch(_){}f.apply(console,arguments)}})();
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        cfg.userContentController.addUserScript(errHook)
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.setValue(false, forKey: "drawsBackground")   // 透出 App 深色背景
+        wv.navigationDelegate = bridge                  // v1.8 导航生命周期日志/调试
+        webViewStore = wv
+        bridge?.attach(wv, state: self)                 // attach 末尾冲 pending 队列（含双击文件/dsts 页）
+        // 首次加载打包进 bundle 的原版离线页面
+        if let url = Bundle.main.url(forResource: "index.html", withExtension: nil, subdirectory: "web") {
+            wv.loadFileURL(url, allowingReadAccessTo: Bundle.main.resourceURL ?? url.deletingLastPathComponent())
+        }
+        // v1.8 调试钩子：GLB_DSTS_URL 环境变量 / debugLoadURL 一次性键（HTTP 对照测试用）。
+        // 注意：这里不走 SwiftUI onAppear——实测本环境下 onAppear 不触发。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            if let u = ProcessInfo.processInfo.environment["GLB_DSTS_URL"] {
+                self.bridge?.loadDstsPage(u)
+            } else if let u = UserDefaults.standard.string(forKey: "debugLoadURL") {
+                UserDefaults.standard.removeObject(forKey: "debugLoadURL")
+                self.bridge?.loadDstsPage(u)
+            }
+        }
+        return wv
+    }
     private let thumbCache = NSCache<NSString, NSImage>()
     // v1.5 双击打开：Finder「打开方式」发来的文件，bridge 还没挂上时先排队（防启动时序丢文件）
     private var pendingOpens: [URL] = []
+    // v1.8 dsts 页面 URL 排队：bridge 未就绪时存这里，attach 后统一冲
+    // （DstsScheme.swift 的 AppState 扩展也要写它，故不能 private）
+    var pendingDstsPage: String?
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.rootKey) ?? Self.defaultRoot
@@ -65,10 +122,11 @@ final class AppState: ObservableObject {
 
     // v1.5：Finder 双击 /「打开方式」入口。多选打开时第一个清场加载、其余叠加
     func openFile(_ url: URL) {
+        NSLog("[dsts-debug] openFile: \(url.path) bridge=\(bridge != nil)")
         DispatchQueue.main.async {
             guard url.pathExtension.lowercased() == "glb" else { return }
-            if let b = self.bridge {
-                self.loadOpened(url, replace: true)
+            if self.bridge != nil {
+                self.openGlbSmart(url)
             } else {
                 if !self.pendingOpens.contains(where: { $0.path == url.path }) {
                     self.pendingOpens.append(url)
@@ -77,16 +135,27 @@ final class AppState: ObservableObject {
         }
     }
 
-    // bridge 挂上后冲排队队列（首个 replace，其余叠加进场景）
+    // bridge 挂上后冲排队队列（文件走智能路由：dsts-opt 树进 dsts 模式，其余原版管线）
     func flushPendingOpens() {
         DispatchQueue.main.async {
+            NSLog("[dsts-debug] flushPendingOpens: files=\(self.pendingOpens.count) dstsPage=\(self.pendingDstsPage ?? "nil")")
             let q = self.pendingOpens
             self.pendingOpens = []
-            for (i, u) in q.enumerated() { self.loadOpened(u, replace: i == 0) }
+            for u in q { self.openGlbSmart(u) }
+            if let s = self.pendingDstsPage {
+                self.pendingDstsPage = nil
+                self.bridge?.loadDstsPage(s)
+            }
         }
     }
 
-    // v1.5：双击打开的实际加载动作——加载后左侧素材网格切到文件所在文件夹，方便 ←/→ 浏览同级
+    // v1.8：glb 加载总入口——dsts-opt 树里的自动切 dsts 渲染模式，普通 glb 走原版管线
+    func openGlbSmart(_ url: URL) {
+        if loadOpenedDstsAware(url) { return }
+        loadOpened(url, replace: true)
+    }
+
+    // v1.5：原版管线的实际加载动作——加载后左侧素材网格切到文件所在文件夹，方便 ←/→ 浏览同级
     private func loadOpened(_ url: URL, replace: Bool) {
         bridge?.loadModel(url, replace: replace)
         let folder = url.deletingLastPathComponent()
@@ -152,12 +221,23 @@ final class AppState: ObservableObject {
 }
 
 // MARK: - Web 桥（Swift → JS 指令；JS → Swift 事件）
-final class ViewerBridge: NSObject, WKScriptMessageHandler {
+final class ViewerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     weak var state: AppState?
     private weak var webView: WKWebView?
     private var pendingJS: [String] = []      // 页面 ready 前的指令队列
     private var pageReady = false
     private var lastGLB: URL?                 // v1.4：最近加载的 glb，←/→ 切换的基准
+
+    // v1.8 调试：导航生命周期（看 dsts:// 顶层导航到底有没有开始）
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        NSLog("[dsts-debug] provisional: \(webView.url?.absoluteString ?? "?")")
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        NSLog("[dsts-debug] provisional FAIL: \(error.localizedDescription)")
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        NSLog("[dsts-debug] didFinish: \(webView.url?.absoluteString ?? "?")")
+    }
 
     func attach(_ wv: WKWebView, state: AppState) {
         self.webView = wv
@@ -256,6 +336,48 @@ final class ViewerBridge: NSObject, WKScriptMessageHandler {
     }
 
     func clearScene() { eval("window.viewer.clearScene()") }
+
+    // v1.8：状态条提示（openDsts 失败等场景用）
+    func reportStatus(_ s: String) { state?.status = s }
+
+    // v1.8：切到内嵌 dsts-viewer 页面（dsts:// 自定义协议，DstsSchemeHandler 供文件）
+    func loadDstsPage(_ urlString: String) {
+        NSLog("[dsts-debug] loadDstsPage: \(urlString) webview=\(webView != nil)")
+        guard let wv = webView else {
+            // 冷启动竞态：onOpenURL 可能早于 webview 创建，先存队列等 attach 后冲
+            state?.pendingDstsPage = urlString
+            return
+        }
+        pageReady = false        // 原页面已卸载，重置就绪状态
+        pendingJS = []
+        // 实验结论：WKWebView.load() 对自定义 scheme 会静默无效，改走 JS location 导航
+        wv.evaluateJavaScript("window.location.href='\(urlString)'", completionHandler: nil)
+        NSLog("[dsts-debug] 已下发 JS location 导航")
+        // v1.8 探测：导航完成后 5 秒发 evaluateJavaScript，若 4 秒无回调 = JS 主线程被卡死
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            guard let self, let w = self.webView else { return }
+            NSLog("[dsts-debug] 心跳1：Swift 主线程活着（导航后 5s）")
+            let done = JSProbe()
+            w.evaluateJavaScript("String('probe@'+location.href)") { r, err in
+                done.flag = true
+                NSLog("[dsts-debug] evaluate 回调: 结果=\(r ?? "nil") err=\(err?.localizedDescription ?? "无")")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+                NSLog("[dsts-debug] 心跳2：Swift 主线程活着（导航后 9s）")
+                if !done.flag { NSLog("[dsts-debug] evaluate 4 秒无响应 → JS 主线程被卡死") }
+            }
+        }
+    }
+
+    // v1.8：从 dsts 模式回到原版查看器页面
+    func reloadNativePage() {
+        pageReady = false
+        pendingJS = []
+        if let url = Bundle.main.url(forResource: "index.html", withExtension: nil, subdirectory: "web") {
+            webView?.loadFileURL(url, allowingReadAccessTo: Bundle.main.resourceURL ?? url.deletingLastPathComponent())
+        }
+    }
+
     func resetCamera() { eval("window.viewer.resetCamera()") }
     func setWireframe(_ on: Bool) { eval("window.viewer.setWireframe(\(on))") }
     // v1.4：渲染模式（tex/nolight/clay/wire）
@@ -268,6 +390,13 @@ final class ViewerBridge: NSObject, WKScriptMessageHandler {
     // v1.4.1 轨迹锚点可视化开关（App 自动化/未来 UI 用）
     func setAnchor(_ on: Bool) { eval("window.viewer.setAnchor(\(on))") }
     func setLight(_ json: String) { eval("window.viewer.setLight(\(json))") }
+    // v1.6：右侧信息栏显隐（顶部三栏开关驱动）/ 拖拽视角开关（自动化验收可直达）
+    func setInfoPanel(_ on: Bool) { eval("window.viewer.setInfoPanel(\(on))") }
+    func setFly(_ on: Bool) { eval("window.viewer.setFly(\(on))") }
+    // v1.6.6：按名字播放动画（技能动作会自动带出同名特效）
+    func playClipByName(_ n: String) { eval("window.viewer.playClipByName('\(n)')") }
+    // v1.7.2：切换游戏运镜（用模型自带 cam_* 相机渲染）
+    func setGameCam(_ on: Bool) { eval("window.viewer.setGameCam(\(on))") }
 
     func screenshot() {
         // JS 回传 dataURL 后弹保存面板
@@ -309,6 +438,9 @@ final class ViewerBridge: NSObject, WKScriptMessageHandler {
             case "debug":
                 // v1.3 验收期：轨道绑定诊断直接上状态条（loaded 不覆盖）
                 self.state?.status = "[debug] \(body["info"] as? String ?? "")"
+            case "jserr":
+                // v1.8：dsts 页面 JS 错误回传（console.error / onerror / unhandledrejection）
+                NSLog("[dsts-jserr] \(body["info"] as? String ?? "")")
             case "nav":
                 // v1.4：←/→ 切换资产（JS 键盘事件转发过来）
                 self.navRelative(body["dir"] as? Int ?? 1)
@@ -346,3 +478,6 @@ extension String {
             .replacingOccurrences(of: "\n", with: "\\n")
     }
 }
+
+// v1.8 探测辅助：可变 flag 包装（闭包捕获用）
+final class JSProbe { var flag = false }

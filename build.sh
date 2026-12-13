@@ -18,6 +18,8 @@ swiftc -O \
   "${SRC}/EffectAnimLibrary.swift" \
   "${SRC}/MainView.swift" \
   "${SRC}/ViewerPane.swift" \
+  "${SRC}/DstsScheme.swift" \
+  "${SRC}/LocalServer.swift" \
   -o "${APP}/Contents/MacOS/${BIN_NAME}"
 
 echo "== 2. 拷贝资源 =="
@@ -28,6 +30,10 @@ if [ -f Resources/AppIcon.icns ]; then
 fi
 # three.js 离线页面整目录拷入（ditto 合并覆盖，规避 cp -R 目标已存在时的嵌套坑）
 ditto Resources/web "${APP}/Contents/Resources/web"
+# v1.8：dsts-viewer 整站产物拷入（cel 渲染模式，WKURLSchemeHandler 经 dsts:// 访问）
+if [ -d Resources/dsts ]; then
+  ditto Resources/dsts "${APP}/Contents/Resources/dsts"
+fi
 # 清理旧构建可能留下的嵌套目录（走废纸篓）
 if [ -d "${APP}/Contents/Resources/web/web" ]; then
   mv "${APP}/Contents/Resources/web/web" "$HOME/.Trash/glbviewer-web-web-$(date +%s)"

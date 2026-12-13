@@ -1,5 +1,5 @@
 // GLB查看器 - 主界面
-// 用途：品牌头 + 三栏布局（目录列表 | 素材网格 | 3D 查看器）
+// 用途：品牌头 + 四栏布局（目录列表 | 素材网格 | 3D 查看器 | 信息栏），其中 1/2/4 栏可收起
 // 调用时机：应用主窗口
 import SwiftUI
 import WebKit
@@ -10,18 +10,32 @@ import UniformTypeIdentifiers
 struct MainView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.scenePhase) private var scenePhase
+    // v1.6 分栏显隐：与 BrandHeader 共用同一批 @AppStorage 键（改一处两边同步）
+    @AppStorage("showFolders") private var showFolders = true
+    @AppStorage("showFiles") private var showFiles = true
+    @AppStorage("showInfo") private var showInfo = true
+
     var body: some View {
         VStack(spacing: 0) {
             BrandHeader(appDelegateRef: {
                 (NSApp.delegate as? AppDelegate)?.showAbout()
-            }, onPickFolder: pickFolder)
+            }, onPickFolder: pickFolder, onDsts: toggleDsts)
             Divider()
             HSplitView {
-                FolderSidebar().frame(minWidth: 200, maxWidth: 280)
-                FileGrid().frame(minWidth: 260, maxWidth: 380)
-                ViewerPane().frame(minWidth: 520)
+                /* 第 1 栏 目录 / 第 2 栏 素材：条件渲染，收起后宽度直接让给视口 */
+                if showFolders {
+                    FolderSidebar().frame(minWidth: 180, maxWidth: 280)
+                }
+                if showFiles {
+                    FileGrid().frame(minWidth: 220, maxWidth: 380)
+                }
+                /* 第 3 栏 视口 + 第 4 栏 信息（信息栏是网页层，随第 3 栏一起） */
+                ViewerPane().frame(minWidth: 420)
             }
         }
+        /* 第 4 栏在网页内部：显隐要经桥接下发；启动时按上次状态恢复一次 */
+        .onAppear { state.bridge?.setInfoPanel(showInfo) }
+        .onChange(of: showInfo) { v in state.bridge?.setInfoPanel(v) }
         .sheet(isPresented: Binding(get: { state.previewURL != nil },
                                     set: { if !$0 { state.previewURL = nil } })) {
             ImagePreview(url: state.previewURL)
@@ -37,6 +51,15 @@ struct MainView: View {
         p.message = "选择素材根目录（默认为数码新世纪 rig 目录）"
         if p.runModal() == .OK, let url = p.url {
             state.setRoot(url)
+        }
+    }
+
+    // v1.8：dsts 渲染模式进出（dsts-viewer 整站内嵌，游戏原版 cel 渲染）
+    private func toggleDsts() {
+        if state.dstsMode {
+            state.backToNative()
+        } else {
+            state.openDsts(slug: nil)   // 空 slug = 图鉴首页，模型在 dsts-viewer 界面里选
         }
     }
 }
@@ -188,7 +211,8 @@ struct FileTile: View {
         case .png:
             state.previewURL = entry.url          // 大图预览
         case .glb:
-            // ⌘点击 = 叠加；普通点击 = 替换加载
+            // dsts-opt 树 = 切 dsts 渲染模式；⌘点击 = 叠加（仅原版模式）；普通点击 = 替换加载
+            if state.loadOpenedDstsAware(entry.url) { return }
             let add = NSEvent.modifierFlags.contains(.command)
             state.bridge?.loadModel(entry.url, replace: !add)
         case .other:

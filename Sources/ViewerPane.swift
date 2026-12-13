@@ -17,7 +17,7 @@ struct ViewerPane: View {
             }
     }
 
-    // 拖入文件：glb 替换加载；png = 贴到当前模型（v1.2 手动贴图）
+    // 拖入文件：glb 替换加载（dsts-opt 树自动进 dsts 渲染模式）；png = 贴到当前模型（v1.2 手动贴图）
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         var handled = false
         for p in providers {
@@ -26,7 +26,7 @@ struct ViewerPane: View {
                       let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
                 DispatchQueue.main.async {
                     if url.pathExtension.lowercased() == "glb" {
-                        state.bridge?.loadModel(url, replace: true)
+                        state.openGlbSmart(url)
                     } else if url.pathExtension.lowercased() == "png" {
                         state.bridge?.applyManualTexture(url)
                     }
@@ -39,24 +39,13 @@ struct ViewerPane: View {
 }
 
 // MARK: - WKWebView 封装（NSViewRepresentable）
+// v1.8：webview/桥改由 AppState 单例持有（ensureWebView），这里只负责挂到视图树。
+// 教训：SwiftUI 会重建 representable，若在此创建 webview 会把已加载页面静默换掉。
 struct ViewerWebView: NSViewRepresentable {
     @EnvironmentObject var state: AppState
 
-    func makeCoordinator() -> ViewerBridge { ViewerBridge() }
-
     func makeNSView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration()
-        // 注册 JS 消息通道（页面经 messageHandlers.viewer 上报 ready/loaded/screenshot/nav）
-        cfg.userContentController.add(context.coordinator, name: "viewer")
-        let wv = WKWebView(frame: .zero, configuration: cfg)
-        wv.setValue(false, forKey: "drawsBackground")   // 透出 App 深色背景
-        context.coordinator.attach(wv, state: state)
-        state.bridge = context.coordinator
-        // 加载打包进 bundle 的离线页面
-        if let url = Bundle.main.url(forResource: "index.html", withExtension: nil, subdirectory: "web") {
-            wv.loadFileURL(url, allowingReadAccessTo: Bundle.main.resourceURL ?? url.deletingLastPathComponent())
-        }
-        return wv
+        return state.ensureWebView()
     }
 
     func updateNSView(_ nsView: WKWebView, context: Context) {}
